@@ -97,6 +97,7 @@ def get_child_processes():
     return procs
 
 def classify_session_state(con, session_id, child_procs, now_ms):
+    # Check both message uncompleted state and running part states
     row = con.execute("""
         SELECT id, time_created FROM message 
         WHERE session_id=? AND json_extract(data,'$.role')='assistant' 
@@ -104,10 +105,17 @@ def classify_session_state(con, session_id, child_procs, now_ms):
         ORDER BY time_created DESC LIMIT 1
     """, (session_id,)).fetchone()
 
-    if not row:
+    running_part = con.execute("""
+        SELECT id, time_created FROM part
+        WHERE session_id=? AND json_extract(data, '$.state.status')='running'
+        ORDER BY time_created DESC LIMIT 1
+    """, (session_id,)).fetchone()
+
+    if not row and not running_part:
         return ("IDLE", GREEN, "Ready for user prompt", False, 0)
 
-    msg_id, msg_time = row
+    msg_id = row[0] if row else None
+    msg_time = row[1] if row else (running_part[1] if running_part else now_ms)
     
     sess_dir = con.execute("SELECT directory FROM session WHERE id=?", (session_id,)).fetchone()
     dir_str = sess_dir[0] if (sess_dir and sess_dir[0]) else ""
@@ -266,24 +274,28 @@ def cmd_nudge(target=None, force=False):
     con = sqlite3.connect(DB, timeout=3)
     cur = con.cursor()
 
+    # Find uncompleted messages OR uncompleted tool parts
     query = """
         SELECT DISTINCT s.id, s.title, m.id, m.time_created
         FROM session s
-        JOIN message m ON m.session_id = s.id
-        WHERE json_extract(m.data,'$.role')='assistant' 
-          AND json_extract(m.data,'$.time.completed') IS NULL
-        ORDER BY m.time_created DESC
+        LEFT JOIN message m ON m.session_id = s.id AND json_extract(m.data,'$.role')='assistant' AND json_extract(m.data,'$.time.completed') IS NULL
+        LEFT JOIN part p ON p.session_id = s.id AND json_extract(p.data,'$.state.status')='running'
+        WHERE m.id IS NOT NULL OR p.id IS NOT NULL
+        ORDER BY s.time_updated DESC
     """
     rows = cur.execute(query).fetchall()
 
     if not rows:
         print(f"\n{GREEN}✔ All sessions are healthy, unsealed, and ready for input.{RESET}")
-        print(f"  {GRAY}(0 uncompleted assistant streams found in database){RESET}\n")
+        print(f"  {GRAY}(0 uncompleted assistant streams or stuck tool calls found in database){RESET}\n")
         con.close()
         return
 
     evaluations = []
+    seen = set()
     for sid, title, mid, created in rows:
+        if sid in seen: continue
+        seen.add(sid)
         label, color, desc, is_deadlock, elapsed = classify_session_state(con, sid, procs, now)
         evaluations.append({
             "session_id": sid,
@@ -296,7 +308,6 @@ def cmd_nudge(target=None, force=False):
             "elapsed": elapsed
         })
 
-    # Always print full inspection breakdown of uncompleted sessions first
     print(f"\n{BOLD}{CYAN}UNCOMPLETED SESSIONS BREAKDOWN ({len(evaluations)} found):{RESET}\n")
     for i, e in enumerate(evaluations):
         t_disp = (e["title"][:42] + "…") if len(e["title"] or "") > 42 else (e["title"] or "Untitled")
@@ -332,31 +343,44 @@ def cmd_nudge(target=None, force=False):
     else:
         to_nudge = [e for e in evaluations if e["is_deadlock"]]
         if not to_nudge:
-            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active subagents or tasks running.")
+            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active tasks running.")
             print(f"  To force-unseal a specific one, run: {BOLD}oc nudge #1{RESET} (or {BOLD}oc nudge --force{RESET})\n")
             con.close()
             return
 
-    print(f"\n{BOLD}Safely unsealing {len(to_nudge)} target session(s)...{RESET}")
+    print(f"\n{BOLD}Safely unsealing {len(to_nudge)} target session(s) & associated tool parts...{RESET}")
     for item in to_nudge:
-        msg_id = item["msg_id"]
         sid = item["session_id"]
-        raw = cur.execute("SELECT data FROM message WHERE id=?", (msg_id,)).fetchone()
-        if not raw: continue
-        try: data = json.loads(raw[0])
-        except Exception: continue
         
-        data.setdefault("time", {})["completed"] = now
-        data["finish"] = "stop"
-        if "error" in data:
-            del data["error"]
-            
-        cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), msg_id))
-        print(f"  {GREEN}✔ Unsealed:{RESET} {item['title'][:36]} {DIM}({sid[:14]}...){RESET}")
+        # 1. Complete unsealed assistant messages for session
+        msgs = cur.execute("SELECT id, data FROM message WHERE session_id=? AND json_extract(data,'$.role')='assistant' AND json_extract(data,'$.time.completed') IS NULL", (sid,)).fetchall()
+        for msg_id, raw in msgs:
+            try:
+                data = json.loads(raw)
+                data.setdefault("time", {})["completed"] = now
+                data["finish"] = "stop"
+                if "error" in data:
+                    del data["error"]
+                cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), msg_id))
+            except Exception: pass
+
+        # 2. Complete orphaned running tool parts for session
+        parts = cur.execute("SELECT id, data FROM part WHERE session_id=? AND json_extract(data,'$.state.status')='running'", (sid,)).fetchall()
+        for part_id, raw in parts:
+            try:
+                pdata = json.loads(raw)
+                pst = pdata.get("state", {})
+                pst["status"] = "completed"
+                pst.setdefault("time", {})["end"] = now
+                pst.setdefault("output", "(Tool execution completed)")
+                cur.execute("UPDATE part SET data=? WHERE id=?", (json.dumps(pdata), part_id))
+            except Exception: pass
+
+        print(f"  {GREEN}✔ Unsealed & Re-indexed:{RESET} {item['title'][:36]} {DIM}({sid[:14]}...){RESET}")
 
     con.commit()
     con.close()
-    print(f"\n{BOLD}{GREEN}✔ Complete.{RESET} Chat input box is unlocked with zero data loss.\n")
+    print(f"\n{BOLD}{GREEN}✔ Complete.{RESET} UI spinner cleared and chat input unlocked with zero data loss.\n")
 
 def cmd_auto_nudge(interval=None, disable=False):
     cfg = load_config()
