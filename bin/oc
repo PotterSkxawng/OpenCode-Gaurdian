@@ -17,7 +17,7 @@ CONFIG_PATH = os.path.join(GUARDIAN_DIR, "config.json")
 PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "ai.opencode.guardian.plist")
 REPO_URL = "https://github.com/PotterSkxawng/opencode-guardian.git"
 INSTALL_URL = "https://raw.githubusercontent.com/PotterSkxawng/opencode-guardian/main/install.sh"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 # ── ANSI Color Palette ──────────────────────────────────────
 RESET  = "\033[0m"
@@ -97,7 +97,7 @@ def get_child_processes():
     return procs
 
 def classify_session_state(con, session_id, child_procs, now_ms):
-    # Check both message uncompleted state and running part states
+    # Check if this session has uncompleted messages
     row = con.execute("""
         SELECT id, time_created FROM message 
         WHERE session_id=? AND json_extract(data,'$.role')='assistant' 
@@ -105,17 +105,23 @@ def classify_session_state(con, session_id, child_procs, now_ms):
         ORDER BY time_created DESC LIMIT 1
     """, (session_id,)).fetchone()
 
-    running_part = con.execute("""
-        SELECT id, time_created FROM part
-        WHERE session_id=? AND json_extract(data, '$.state.status')='running'
-        ORDER BY time_created DESC LIMIT 1
-    """, (session_id,)).fetchone()
+    # Query active subagent children details
+    child_rows = con.execute("""
+        SELECT s.id, s.title, max(m.time_created) as last_act
+        FROM session s
+        JOIN message m ON m.session_id = s.id
+        WHERE s.parent_id=? AND json_extract(m.data, '$.role')='assistant' 
+          AND json_extract(m.data, '$.time.completed') IS NULL
+        GROUP BY s.id
+    """, (session_id,)).fetchall()
 
-    if not row and not running_part:
-        return ("IDLE", GREEN, "Ready for user prompt", False, 0)
+    active_children_count = len(child_rows)
+
+    if not row and active_children_count == 0:
+        return ("IDLE", GREEN, "Ready for user prompt", False, 0, [])
 
     msg_id = row[0] if row else None
-    msg_time = row[1] if row else (running_part[1] if running_part else now_ms)
+    msg_time = row[1] if row else now_ms
     
     sess_dir = con.execute("SELECT directory FROM session WHERE id=?", (session_id,)).fetchone()
     dir_str = sess_dir[0] if (sess_dir and sess_dir[0]) else ""
@@ -139,25 +145,19 @@ def classify_session_state(con, session_id, child_procs, now_ms):
 
     elapsed_sec = max(0, (now_ms - last_activity_time) / 1000)
 
-    active_children = con.execute("""
-        SELECT count(*) FROM session s
-        JOIN message m ON m.session_id = s.id
-        WHERE s.parent_id=? AND json_extract(m.data, '$.role')='assistant' 
-          AND json_extract(m.data, '$.time.completed') IS NULL
-    """, (session_id,)).fetchone()[0]
-
-    if active_children > 0 and elapsed_sec < 90:
-        return ("SUBAGENTS WORKING", PURPLE, f"{active_children} subagent(s) actively running", False, elapsed_sec)
+    # Subagents Active: NEVER deadlock, PROTECT THEM
+    if active_children_count > 0:
+        return ("SUBAGENTS WORKING", PURPLE, f"{active_children_count} active subagent session(s)", False, elapsed_sec, child_rows)
 
     if session_has_active_proc and elapsed_sec < 60:
-        return ("TOOL EXECUTING", CYAN, "Running child shell task / compiler", False, elapsed_sec)
+        return ("TOOL EXECUTING", CYAN, "Running child shell task / compiler", False, elapsed_sec, [])
 
     if elapsed_sec < 30:
-        return ("STREAMING / LLM", BLUE, f"Active token stream ({int(elapsed_sec)}s)", False, elapsed_sec)
+        return ("STREAMING / LLM", BLUE, f"Active token stream ({int(elapsed_sec)}s)", False, elapsed_sec, [])
     elif elapsed_sec < 75:
-        return ("SLOW NETWORK", YELLOW, f"Waiting on provider response ({int(elapsed_sec)}s)", False, elapsed_sec)
+        return ("SLOW NETWORK", YELLOW, f"Waiting on provider response ({int(elapsed_sec)}s)", False, elapsed_sec, [])
     else:
-        return ("DEADLOCKED", RED, f"Idle for {int(elapsed_sec)}s with zero activity", True, elapsed_sec)
+        return ("DEADLOCKED", RED, f"Idle for {int(elapsed_sec)}s with zero activity", True, elapsed_sec, [])
 
 def render_header(title="SYSTEM DASHBOARD"):
     w = term_width()
@@ -214,11 +214,11 @@ def cmd_status(limit=8):
               (SELECT json_extract(p.data,'$.state.input.command') FROM part p
                WHERE p.session_id=s.id AND json_extract(p.data,'$.type')='tool'
                ORDER BY p.time_created DESC LIMIT 1) as last_cmd
-            FROM session s ORDER BY s.time_updated DESC LIMIT {limit}
+            FROM session s WHERE s.parent_id IS NULL ORDER BY s.time_updated DESC LIMIT {limit}
         """).fetchall()
 
         for idx, (sid, title, upd, msgs, last_cmd) in enumerate(sessions):
-            state_label, state_color, state_desc, is_deadlock, elapsed = classify_session_state(con, sid, procs, now_ms)
+            state_label, state_color, state_desc, is_deadlock, elapsed, subagents = classify_session_state(con, sid, procs, now_ms)
             badge = f"{state_color}{BOLD}[{state_label}]{RESET}"
             t_disp = (title[:46] + "…") if len(title or "") > 46 else (title or "Untitled")
             age_str = format_age(upd)
@@ -226,6 +226,11 @@ def cmd_status(limit=8):
             print(f"  {DIM}#{idx+1:02d}{RESET} {badge} {BOLD}{WHITE}{t_disp}{RESET} {DIM}• {age_str}{RESET}")
             print(f"       {GRAY}Status:{RESET} {state_color}{state_desc}{RESET}  {GRAY}Messages:{RESET} {CYAN}{msgs}{RESET}")
             
+            if subagents:
+                for csid, ctitle, cact in subagents[:4]:
+                    sub_t = (ctitle[:38] + "…") if len(ctitle or "") > 38 else (ctitle or "Subagent")
+                    print(f"       {PURPLE}└─ Subagent:{RESET} {sub_t} {DIM}({format_age(cact)}){RESET}")
+
             if last_cmd:
                 cmd_clean = last_cmd.replace("\n", " ")
                 cmd_disp = (cmd_clean[:w - 18] + "…") if len(cmd_clean) > (w - 18) else cmd_clean
@@ -274,20 +279,20 @@ def cmd_nudge(target=None, force=False):
     con = sqlite3.connect(DB, timeout=3)
     cur = con.cursor()
 
-    # Find uncompleted messages OR uncompleted tool parts
+    # Query all active root sessions or sessions with active uncompleted messages
     query = """
         SELECT DISTINCT s.id, s.title, m.id, m.time_created
         FROM session s
-        LEFT JOIN message m ON m.session_id = s.id AND json_extract(m.data,'$.role')='assistant' AND json_extract(m.data,'$.time.completed') IS NULL
-        LEFT JOIN part p ON p.session_id = s.id AND json_extract(p.data,'$.state.status')='running'
-        WHERE m.id IS NOT NULL OR p.id IS NOT NULL
+        JOIN message m ON m.session_id = s.id
+        WHERE json_extract(m.data,'$.role')='assistant' 
+          AND json_extract(m.data,'$.time.completed') IS NULL
         ORDER BY s.time_updated DESC
     """
     rows = cur.execute(query).fetchall()
 
     if not rows:
         print(f"\n{GREEN}✔ All sessions are healthy, unsealed, and ready for input.{RESET}")
-        print(f"  {GRAY}(0 uncompleted assistant streams or stuck tool calls found in database){RESET}\n")
+        print(f"  {GRAY}(0 uncompleted assistant streams found in database){RESET}\n")
         con.close()
         return
 
@@ -296,7 +301,7 @@ def cmd_nudge(target=None, force=False):
     for sid, title, mid, created in rows:
         if sid in seen: continue
         seen.add(sid)
-        label, color, desc, is_deadlock, elapsed = classify_session_state(con, sid, procs, now)
+        label, color, desc, is_deadlock, elapsed, subagents = classify_session_state(con, sid, procs, now)
         evaluations.append({
             "session_id": sid,
             "title": title,
@@ -305,10 +310,12 @@ def cmd_nudge(target=None, force=False):
             "color": color,
             "desc": desc,
             "is_deadlock": is_deadlock,
-            "elapsed": elapsed
+            "elapsed": elapsed,
+            "subagents": subagents
         })
 
-    print(f"\n{BOLD}{CYAN}UNCOMPLETED SESSIONS BREAKDOWN ({len(evaluations)} found):{RESET}\n")
+    # ALWAYS print complete breakdown with all subagents detailed
+    print(f"\n{BOLD}{CYAN}UNCOMPLETED SESSIONS & SUBAGENTS BREAKDOWN ({len(evaluations)} found):{RESET}\n")
     for i, e in enumerate(evaluations):
         t_disp = (e["title"][:42] + "…") if len(e["title"] or "") > 42 else (e["title"] or "Untitled")
         if force:
@@ -321,6 +328,10 @@ def cmd_nudge(target=None, force=False):
             
         print(f"  {BOLD}#{i+1:<2}{RESET} {e['color']}[{e['label']:<16}]{RESET} {WHITE}{t_disp}{RESET} {action_tag}")
         print(f"       {DIM}Details: {e['desc']}{RESET}")
+        if e.get("subagents"):
+            for csid, ctitle, cact in e["subagents"]:
+                sub_t = (ctitle[:40] + "…") if len(ctitle or "") > 40 else (ctitle or "Subagent")
+                print(f"       {PURPLE}├─ Active Sub-agent:{RESET} {sub_t} {DIM}(Active {format_age(cact)}){RESET}")
 
     to_nudge = []
     if target:
@@ -341,18 +352,20 @@ def cmd_nudge(target=None, force=False):
     elif force:
         to_nudge = evaluations
     else:
-        to_nudge = [e for e in evaluations if e["is_deadlock"]]
+        # Strictly nudge ONLY DEADLOCKED sessions that have NO subagents running
+        to_nudge = [e for e in evaluations if e["is_deadlock"] and not e.get("subagents")]
         if not to_nudge:
-            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active tasks running.")
+            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active subagents or tasks.")
+            print(f"  Active subagent pipelines are {BOLD}{GREEN}protected{RESET} from accidental completion.")
             print(f"  To force-unseal a specific one, run: {BOLD}oc nudge #1{RESET} (or {BOLD}oc nudge --force{RESET})\n")
             con.close()
             return
 
-    print(f"\n{BOLD}Safely unsealing {len(to_nudge)} target session(s) & associated tool parts...{RESET}")
+    print(f"\n{BOLD}Safely unsealing {len(to_nudge)} target session(s)...{RESET}")
     for item in to_nudge:
         sid = item["session_id"]
         
-        # 1. Complete unsealed assistant messages for session
+        # Complete unsealed assistant messages for session ONLY
         msgs = cur.execute("SELECT id, data FROM message WHERE session_id=? AND json_extract(data,'$.role')='assistant' AND json_extract(data,'$.time.completed') IS NULL", (sid,)).fetchall()
         for msg_id, raw in msgs:
             try:
@@ -364,23 +377,11 @@ def cmd_nudge(target=None, force=False):
                 cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), msg_id))
             except Exception: pass
 
-        # 2. Complete orphaned running tool parts for session
-        parts = cur.execute("SELECT id, data FROM part WHERE session_id=? AND json_extract(data,'$.state.status')='running'", (sid,)).fetchall()
-        for part_id, raw in parts:
-            try:
-                pdata = json.loads(raw)
-                pst = pdata.get("state", {})
-                pst["status"] = "completed"
-                pst.setdefault("time", {})["end"] = now
-                pst.setdefault("output", "(Tool execution completed)")
-                cur.execute("UPDATE part SET data=? WHERE id=?", (json.dumps(pdata), part_id))
-            except Exception: pass
-
-        print(f"  {GREEN}✔ Unsealed & Re-indexed:{RESET} {item['title'][:36]} {DIM}({sid[:14]}...){RESET}")
+        print(f"  {GREEN}✔ Unsealed:{RESET} {item['title'][:36]} {DIM}({sid[:14]}...){RESET}")
 
     con.commit()
     con.close()
-    print(f"\n{BOLD}{GREEN}✔ Complete.{RESET} UI spinner cleared and chat input unlocked with zero data loss.\n")
+    print(f"\n{BOLD}{GREEN}✔ Complete.{RESET} Input unsealed with zero subagent interference.\n")
 
 def cmd_auto_nudge(interval=None, disable=False):
     cfg = load_config()
