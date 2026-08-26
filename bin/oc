@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenCode CLI (oc) - Precision Session Classifier & Safe Recovery Suite
+OpenCode Guardian (oc) - Precision Session Classifier & Safe Recovery Suite
 Cross-Mac, User-Independent Open Source Edition
 """
 
@@ -97,11 +97,11 @@ def get_child_processes():
     return procs
 
 def classify_session_state(con, session_id, child_procs, now_ms):
-    # Check if this session has uncompleted messages
+    # Query latest assistant message
     row = con.execute("""
-        SELECT id, time_created FROM message 
-        WHERE session_id=? AND json_extract(data,'$.role')='assistant' 
-          AND json_extract(data,'$.time.completed') IS NULL
+        SELECT id, time_created, json_extract(data,'$.time.completed'), json_extract(data,'$.tokens.output')
+        FROM message 
+        WHERE session_id=? AND json_extract(data,'$.role')='assistant'
         ORDER BY time_created DESC LIMIT 1
     """, (session_id,)).fetchone()
 
@@ -117,12 +117,19 @@ def classify_session_state(con, session_id, child_procs, now_ms):
 
     active_children_count = len(child_rows)
 
+    # If no assistant message at all and no children, session is IDLE
     if not row and active_children_count == 0:
         return ("IDLE", GREEN, "Ready for user prompt", False, 0, [])
 
-    msg_id = row[0] if row else None
-    msg_time = row[1] if row else now_ms
-    
+    msg_id, msg_time, msg_completed, msg_out_tokens = row if row else (None, now_ms, now_ms, 1)
+
+    # Check if latest assistant message is empty dead-end (0 output tokens and completed with empty parts)
+    is_empty_deadend = False
+    if msg_completed and (msg_out_tokens == 0 or msg_out_tokens is None):
+        parts_count = con.execute("SELECT count(*) FROM part WHERE message_id=?", (msg_id,)).fetchone()[0]
+        if parts_count == 0:
+            is_empty_deadend = True
+
     sess_dir = con.execute("SELECT directory FROM session WHERE id=?", (session_id,)).fetchone()
     dir_str = sess_dir[0] if (sess_dir and sess_dir[0]) else ""
 
@@ -145,12 +152,19 @@ def classify_session_state(con, session_id, child_procs, now_ms):
 
     elapsed_sec = max(0, (now_ms - last_activity_time) / 1000)
 
+    # If message is fully completed and not a dead-end, it's IDLE
+    if msg_completed and not is_empty_deadend and active_children_count == 0:
+        return ("IDLE", GREEN, "Ready for user prompt", False, 0, [])
+
     # Subagents Active: NEVER deadlock, PROTECT THEM
     if active_children_count > 0:
         return ("SUBAGENTS WORKING", PURPLE, f"{active_children_count} active subagent session(s)", False, elapsed_sec, child_rows)
 
     if session_has_active_proc and elapsed_sec < 60:
         return ("TOOL EXECUTING", CYAN, "Running child shell task / compiler", False, elapsed_sec, [])
+
+    if is_empty_deadend:
+        return ("EMPTY DEADLOCK", RED, f"Empty response with 0 output tokens ({int(elapsed_sec)}s)", True, elapsed_sec, [])
 
     if elapsed_sec < 30:
         return ("STREAMING / LLM", BLUE, f"Active token stream ({int(elapsed_sec)}s)", False, elapsed_sec, [])
@@ -164,8 +178,8 @@ def render_header(title="SYSTEM DASHBOARD"):
     now_str = time.strftime("%A, %b %d • %H:%M:%S")
     print()
     print(f"{BLUE}╭{'─' * (w - 2)}╮{RESET}")
-    title_line = f"  {BOLD}{CYAN}⚡ OPENCODE ENGINE{RESET} {GRAY}│{RESET} {BOLD}{WHITE}{title}{RESET}"
-    space_len = w - len(f"  ⚡ OPENCODE ENGINE │ {title}") - len(now_str) - 4
+    title_line = f"  {BOLD}{CYAN}⚡ OPENCODE GUARDIAN{RESET} {GRAY}│{RESET} {BOLD}{WHITE}{title}{RESET}"
+    space_len = w - len(f"  ⚡ OPENCODE GUARDIAN │ {title}") - len(now_str) - 4
     if space_len < 1: space_len = 1
     print(f"{BLUE}│{RESET}{title_line}{' ' * space_len}{DIM}{now_str}{RESET}  {BLUE}│{RESET}")
     print(f"{BLUE}╰{'─' * (w - 2)}╯{RESET}")
@@ -279,20 +293,26 @@ def cmd_nudge(target=None, force=False):
     con = sqlite3.connect(DB, timeout=3)
     cur = con.cursor()
 
-    # Query all active root sessions or sessions with active uncompleted messages
     query = """
         SELECT DISTINCT s.id, s.title, m.id, m.time_created
         FROM session s
         JOIN message m ON m.session_id = s.id
         WHERE json_extract(m.data,'$.role')='assistant' 
-          AND json_extract(m.data,'$.time.completed') IS NULL
+          AND (
+              json_extract(m.data,'$.time.completed') IS NULL
+              OR (
+                  json_extract(m.data,'$.tokens.output')=0
+                  AND NOT EXISTS (SELECT 1 FROM part WHERE message_id=m.id)
+                  AND m.id = (SELECT id FROM message WHERE session_id=s.id ORDER BY time_created DESC LIMIT 1)
+              )
+          )
         ORDER BY s.time_updated DESC
     """
     rows = cur.execute(query).fetchall()
 
     if not rows:
         print(f"\n{GREEN}✔ All sessions are healthy, unsealed, and ready for input.{RESET}")
-        print(f"  {GRAY}(0 uncompleted assistant streams found in database){RESET}\n")
+        print(f"  {GRAY}(0 uncompleted or empty stalled streams found in database){RESET}\n")
         con.close()
         return
 
@@ -314,7 +334,6 @@ def cmd_nudge(target=None, force=False):
             "subagents": subagents
         })
 
-    # ALWAYS print complete breakdown with all subagents detailed
     print(f"\n{BOLD}{CYAN}UNCOMPLETED SESSIONS & SUBAGENTS BREAKDOWN ({len(evaluations)} found):{RESET}\n")
     for i, e in enumerate(evaluations):
         t_disp = (e["title"][:42] + "…") if len(e["title"] or "") > 42 else (e["title"] or "Untitled")
@@ -352,10 +371,9 @@ def cmd_nudge(target=None, force=False):
     elif force:
         to_nudge = evaluations
     else:
-        # Strictly nudge ONLY DEADLOCKED sessions that have NO subagents running
         to_nudge = [e for e in evaluations if e["is_deadlock"] and not e.get("subagents")]
         if not to_nudge:
-            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active subagents or tasks.")
+            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active tasks.")
             print(f"  Active subagent pipelines are {BOLD}{GREEN}protected{RESET} from accidental completion.")
             print(f"  To force-unseal a specific one, run: {BOLD}oc nudge #1{RESET} (or {BOLD}oc nudge --force{RESET})\n")
             con.close()
@@ -365,16 +383,25 @@ def cmd_nudge(target=None, force=False):
     for item in to_nudge:
         sid = item["session_id"]
         
-        # Complete unsealed assistant messages for session ONLY
-        msgs = cur.execute("SELECT id, data FROM message WHERE session_id=? AND json_extract(data,'$.role')='assistant' AND json_extract(data,'$.time.completed') IS NULL", (sid,)).fetchall()
+        # 1. Unseal assistant messages
+        msgs = cur.execute("SELECT id, data FROM message WHERE session_id=? AND json_extract(data,'$.role')='assistant'", (sid,)).fetchall()
         for msg_id, raw in msgs:
             try:
                 data = json.loads(raw)
-                data.setdefault("time", {})["completed"] = now
-                data["finish"] = "stop"
-                if "error" in data:
-                    del data["error"]
-                cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), msg_id))
+                if not data.get("time", {}).get("completed") or data.get("tokens", {}).get("output") == 0:
+                    data.setdefault("time", {})["completed"] = now
+                    data["finish"] = "stop"
+                    if "error" in data:
+                        del data["error"]
+                    cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), msg_id))
+                    
+                    # Ensure a minimal text part exists so UI renders cleanly
+                    part_exists = cur.execute("SELECT 1 FROM part WHERE message_id=?", (msg_id,)).fetchone()
+                    if not part_exists:
+                        part_id = f"prt_heal_{int(time.time()*1000)}"
+                        part_data = json.dumps({"type": "text", "text": "(Session recovered via OpenCode Guardian)"})
+                        cur.execute("INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)",
+                                    (part_id, msg_id, sid, now, now, part_data))
             except Exception: pass
 
         print(f"  {GREEN}✔ Unsealed:{RESET} {item['title'][:36]} {DIM}({sid[:14]}...){RESET}")
@@ -500,7 +527,7 @@ def cmd_restart():
 def main():
     parser = argparse.ArgumentParser(
         prog="oc",
-        description="OpenCode CLI — Precision State Classifier & Safe Recovery Suite",
+        description="OpenCode Guardian — Precision State Classifier & Safe Recovery Suite",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("-v", "--version", action="store_true", help="Show OpenCode Guardian version")
