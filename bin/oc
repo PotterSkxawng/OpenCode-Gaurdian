@@ -77,11 +77,9 @@ def get_child_processes():
         parts = line.split(None, 5)
         if len(parts) < 6: continue
         pid, ppid, cpu, mem, etime, cmd = parts
-        # Match developer tools and tasks, ignoring global non-session daemons
         if any(tool in cmd for tool in ["npm", "tsc", "node", "cargo", "bun", "vitest", "jest", "webpack", "rg", "git", "python", "swift"]):
             if not any(ign in cmd for ign in ["/System/", "/usr/libexec/", "guardian.py", "oc status", "oc top", "language_server", "MSTeams", "Discord", "Flow"]):
                 try:
-                    # Determine elapsed seconds for process
                     proc_elapsed = 0
                     if ":" in etime:
                         ep = etime.split(":")
@@ -140,7 +138,6 @@ def classify_session_state(con, session_id, child_procs, now_ms):
           AND json_extract(m.data, '$.time.completed') IS NULL
     """, (session_id,)).fetchone()[0]
 
-    # If subagents are marked active but haven't produced any activity for > 90s, they are likely deadlocked subagents
     if active_children > 0 and elapsed_sec < 90:
         return ("SUBAGENTS WORKING", PURPLE, f"{active_children} subagent(s) actively running", False, elapsed_sec)
 
@@ -164,6 +161,12 @@ def render_header(title="SYSTEM DASHBOARD"):
     if space_len < 1: space_len = 1
     print(f"{BLUE}│{RESET}{title_line}{' ' * space_len}{DIM}{now_str}{RESET}  {BLUE}│{RESET}")
     print(f"{BLUE}╰{'─' * (w - 2)}╯{RESET}")
+
+def cmd_version():
+    cfg = load_config()
+    print(f"\n{BOLD}{CYAN}OpenCode Guardian{RESET} version {BOLD}{VERSION}{RESET} (macOS universal)")
+    print(f"Daemon PID: {get_guardian_pid() or 'stopped'}")
+    print(f"Auto-Nudge: {'Enabled' if cfg.get('auto_nudge', False) else 'Disabled'}\n")
 
 def cmd_status(limit=8):
     w = term_width()
@@ -274,7 +277,8 @@ def cmd_nudge(target=None, force=False):
     rows = cur.execute(query).fetchall()
 
     if not rows:
-        print(f"\n{GREEN}✔ All sessions are healthy, unsealed, and ready for input.{RESET}\n")
+        print(f"\n{GREEN}✔ All sessions are healthy, unsealed, and ready for input.{RESET}")
+        print(f"  {GRAY}(0 uncompleted assistant streams found in database){RESET}\n")
         con.close()
         return
 
@@ -292,37 +296,43 @@ def cmd_nudge(target=None, force=False):
             "elapsed": elapsed
         })
 
-    to_nudge = []
+    # Always print full inspection breakdown of uncompleted sessions first
+    print(f"\n{BOLD}{CYAN}UNCOMPLETED SESSIONS BREAKDOWN ({len(evaluations)} found):{RESET}\n")
+    for i, e in enumerate(evaluations):
+        t_disp = (e["title"][:42] + "…") if len(e["title"] or "") > 42 else (e["title"] or "Untitled")
+        if force:
+            action_tag = f"{YELLOW}→ FORCE NUDGE{RESET}"
+        elif target:
+            is_tgt = (target.startswith("#") and target[1:].isdigit() and int(target[1:]) - 1 == i) or (e["session_id"].startswith(target))
+            action_tag = f"{GREEN}→ TARGET NUDGE{RESET}" if is_tgt else f"{GRAY}→ SKIPPED{RESET}"
+        else:
+            action_tag = f"{GREEN}→ WILL NUDGE{RESET}" if e["is_deadlock"] else f"{GRAY}→ PROTECTED{RESET}"
+            
+        print(f"  {BOLD}#{i+1:<2}{RESET} {e['color']}[{e['label']:<16}]{RESET} {WHITE}{t_disp}{RESET} {action_tag}")
+        print(f"       {DIM}Details: {e['desc']}{RESET}")
 
+    to_nudge = []
     if target:
         if target.startswith("#") and target[1:].isdigit():
             idx = int(target[1:]) - 1
             if 0 <= idx < len(evaluations):
                 to_nudge = [evaluations[idx]]
             else:
-                print(f"{RED}✖ Index {target} out of range (1-{len(evaluations)}){RESET}")
+                print(f"\n{RED}✖ Index {target} out of range (1-{len(evaluations)}){RESET}\n")
                 con.close()
                 return
         else:
             to_nudge = [e for e in evaluations if e["session_id"] == target or e["session_id"].startswith(target)]
             if not to_nudge:
-                print(f"{RED}✖ No stuck session found matching '{target}'{RESET}")
+                print(f"\n{RED}✖ No session found matching '{target}'{RESET}\n")
                 con.close()
                 return
     elif force:
         to_nudge = evaluations
     else:
         to_nudge = [e for e in evaluations if e["is_deadlock"]]
-        
-        print(f"\n{BOLD}{CYAN}UNCOMPLETED SESSIONS BREAKDOWN ({len(evaluations)} found):{RESET}\n")
-        for i, e in enumerate(evaluations):
-            t_disp = (e["title"][:42] + "…") if len(e["title"] or "") > 42 else (e["title"] or "Untitled")
-            action_tag = f"{GREEN}→ WILL NUDGE{RESET}" if e["is_deadlock"] else f"{GRAY}→ PROTECTED{RESET}"
-            print(f"  {BOLD}#{i+1:<2}{RESET} {e['color']}[{e['label']:<16}]{RESET} {WHITE}{t_disp}{RESET} {action_tag}")
-            print(f"       {DIM}Details: {e['desc']}{RESET}")
-
         if not to_nudge:
-            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} Active tasks are running.")
+            print(f"\n{GREEN}✔ No deadlocked sessions detected.{RESET} All uncompleted sessions have active subagents or tasks running.")
             print(f"  To force-unseal a specific one, run: {BOLD}oc nudge #1{RESET} (or {BOLD}oc nudge --force{RESET})\n")
             con.close()
             return
@@ -365,7 +375,6 @@ def cmd_auto_nudge(interval=None, disable=False):
         print(f"\n{GREEN}✔ Auto-Nudge enabled!{RESET} Guardian will automatically heal deadlocked sessions every {BOLD}{interval} seconds{RESET}.\n")
         return
     
-    # Print current status
     status_str = f"{GREEN}Enabled (every {cfg.get('interval', 30)}s){RESET}" if cfg.get("auto_nudge", False) else f"{GRAY}Disabled{RESET}"
     print(f"\n{BOLD}OpenCode Guardian Auto-Nudge Settings:{RESET}")
     print(f"  Status   : {status_str}")
@@ -469,13 +478,14 @@ def main():
         description="OpenCode CLI — Precision State Classifier & Safe Recovery Suite",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("-v", "--version", action="version", version=f"oc {VERSION}")
+    parser.add_argument("-v", "--version", action="store_true", help="Show OpenCode Guardian version")
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
 
     status_p = subparsers.add_parser("status", help="Display full system and session overview")
     status_p.add_argument("-a", "--all", action="store_true", help="Display up to 20 sessions")
 
     subparsers.add_parser("top", help="Interactive live-updating dashboard")
+    subparsers.add_parser("version", help="Print OpenCode Guardian version")
     
     nudge_p = subparsers.add_parser("nudge", help="Safely recover and unfreeze stalled assistant sessions")
     nudge_p.add_argument("target", nargs="?", default=None, help="Index (#1, #2) or session ID to unseal")
@@ -496,7 +506,9 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "status" or args.command is None:
+    if getattr(args, "version", False) or args.command == "version":
+        cmd_version()
+    elif args.command == "status" or args.command is None:
         cmd_status(limit=20 if getattr(args, "all", False) else 8)
     elif args.command == "top":
         cmd_top()
