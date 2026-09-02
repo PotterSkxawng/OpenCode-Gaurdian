@@ -17,7 +17,7 @@ CONFIG_PATH = os.path.join(GUARDIAN_DIR, "config.json")
 PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "ai.opencode.guardian.plist")
 REPO_URL = "https://github.com/PotterSkxawng/opencode-guardian.git"
 INSTALL_URL = "https://raw.githubusercontent.com/PotterSkxawng/opencode-guardian/main/install.sh"
-VERSION = "1.1.2"
+VERSION = "1.2.1"
 
 # ── ANSI Color Palette ──────────────────────────────────────
 RESET  = "\033[0m"
@@ -426,6 +426,38 @@ def cmd_auto_nudge(interval=None, disable=False):
     print(f"\n  To change: {BOLD}oc auto-nudge --interval 20{RESET}")
     print(f"  To stop  : {BOLD}oc auto-nudge --disable{RESET}\n")
 
+def cmd_keep_awake(mode=None):
+    cfg = load_config()
+    if mode == "on":
+        cfg["keep_awake"] = True
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Keep-Awake enabled.{RESET} Guardian will hold a macOS wake assertion "
+              f"(caffeinate) whenever subagent streams are active, and release it {BOLD}120s{RESET} "
+              f"after the swarm goes idle.\n{DIM}This prevents sleep-induced socket teardown errors "
+              f"('other side closed', 'Headers Timeout') during swarm runs.{RESET}\n")
+        return
+    if mode == "off":
+        cfg["keep_awake"] = False
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Keep-Awake disabled.{RESET} Mac sleep behaviour returns to system defaults.\n")
+        return
+    # status view
+    on = cfg.get("keep_awake", False)
+    status_str = f"{GREEN}Enabled{RESET} (auto-holds wake assertion while streams are active)" if on else f"{GRAY}Disabled{RESET}"
+    caff = None
+    try:
+        out = subprocess.check_output(["pgrep", "-fl", "caffeinate -ism"], text=True).strip()
+        caff = out.splitlines()[0] if out else None
+    except Exception:
+        pass
+    holding = f"{GREEN}yes{RESET} ({caff})" if caff else f"{GRAY}no (no active swarm){RESET}"
+    print(f"\n{BOLD}OpenCode Guardian Keep-Awake Settings:{RESET}")
+    print(f"  Status        : {status_str}")
+    print(f"  Assertion held: {holding}")
+    print(f"  Settle delay  : 120s after last active stream")
+    print(f"\n  To enable : {BOLD}oc keep-awake on{RESET}")
+    print(f"  To disable: {BOLD}oc keep-awake off{RESET}\n")
+
 def cmd_update():
     print(f"\n{BOLD}Updating OpenCode Guardian to latest release...{RESET}")
     try:
@@ -502,6 +534,40 @@ def cmd_optimize():
                 print(f"  {RED}✖ Error optimizing {db_path}: {e}{RESET}")
     print(f"\n{BOLD}{GREEN}✔ SQLite database engine fully optimized.{RESET}\n")
 
+def cmd_start():
+    uid = os.getuid()
+    print(f"\n{BOLD}Starting OpenCode Guardian background daemon...{RESET}")
+    # refuse to double-start: launchd KeepAlive will relaunch it if we bootout+kill
+    gpid = get_guardian_pid()
+    if gpid:
+        print(f"{GREEN}✔ Guardian already running (PID {gpid}).{RESET} Use {BOLD}oc restart{RESET} to reload.\n")
+        return
+    if not os.path.exists(PLIST_PATH):
+        print(f"{RED}✖ LaunchAgent not found at {PLIST_PATH}.{RESET} Run the installer first:\n"
+              f"  curl -fsSL {INSTALL_URL} | bash\n")
+        return
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", PLIST_PATH], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    gpid = get_guardian_pid()
+    if gpid:
+        print(f"{GREEN}✔ Guardian daemon started (PID {gpid}){RESET}\n")
+    else:
+        print(f"{RED}✖ Failed to start daemon via launchd.{RESET}\n")
+
+def cmd_stop():
+    uid = os.getuid()
+    print(f"\n{BOLD}Stopping OpenCode Guardian background daemon...{RESET}")
+    gpid = get_guardian_pid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/ai.opencode.guardian"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-9", "-f", "guardian.py"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    if get_guardian_pid():
+        print(f"{RED}✖ Daemon still alive — try 'oc stop' again or check launchctl list.{RESET}\n")
+    else:
+        was = f" (was PID {gpid})" if gpid else ""
+        print(f"{GREEN}✔ Guardian daemon stopped{was}. SQLite tuning stays applied;{RESET}")
+        print(f"{DIM}  it will NOT auto-start on login until you run 'oc start' (KeepAlive re-enables it).{RESET}\n")
+
 def cmd_restart():
     uid = os.getuid()
     print(f"\n{BOLD}Restarting OpenCode Guardian background daemon...{RESET}")
@@ -541,12 +607,17 @@ def main():
 
     subparsers.add_parser("update", help="Update OpenCode Guardian to the latest release")
     subparsers.add_parser("prune", help="Clean up stuck search or git snapshot processes")
+
+    keepawake_p = subparsers.add_parser("keep-awake", help="Toggle macOS sleep prevention during active subagent swarms")
+    keepawake_p.add_argument("mode", nargs="?", choices=["on", "off"], default=None, help="Enable or disable (no arg = status)")
     
     logs_p = subparsers.add_parser("logs", help="View Guardian auto-healing logs")
     logs_p.add_argument("-n", "--lines", type=int, default=15, help="Number of lines to show")
 
     subparsers.add_parser("optimize", help="Apply SQLite high-throughput tuning")
     subparsers.add_parser("restart", help="Restart Guardian background daemon")
+    subparsers.add_parser("start", help="Start Guardian background daemon")
+    subparsers.add_parser("stop", help="Stop Guardian background daemon (stays stopped until 'oc start')")
 
     args = parser.parse_args()
 
@@ -564,12 +635,18 @@ def main():
         cmd_update()
     elif args.command == "prune":
         cmd_prune()
+    elif args.command == "keep-awake":
+        cmd_keep_awake(getattr(args, "mode", None))
     elif args.command == "logs":
         cmd_logs(args.lines)
     elif args.command == "optimize":
         cmd_optimize()
     elif args.command == "restart":
         cmd_restart()
+    elif args.command == "start":
+        cmd_start()
+    elif args.command == "stop":
+        cmd_stop()
     else:
         parser.print_help()
 

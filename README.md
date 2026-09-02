@@ -49,7 +49,10 @@ No external Python dependencies or brew packages required.
 | `oc update` | Pull and apply the latest Guardian updates immediately. |
 | `oc prune` | Terminate runaway background search or git snapshot workers. |
 | `oc optimize` | Apply WAL journal mode, 1GB memory maps, and 64MB SQLite cache. |
+| `oc keep-awake` | Toggle macOS sleep prevention while subagent swarms are active (`on` / `off`). |
 | `oc logs` | Stream live daemon event logs. |
+| `oc start` | Start the background daemon (no-op if already running). |
+| `oc stop` | Stop the background daemon — stays stopped until you `oc start`. |
 | `oc restart` | Restart the background daemon via macOS `launchd`. |
 
 ---
@@ -131,3 +134,28 @@ opencode-guardian/
 ## License
 
 OpenCode Guardian is licensed under the [Apache License 2.0](LICENSE).
+
+
+---
+
+## Keep-Awake: sleep-safe swarm runs (v1.2+; oc start/stop added in v1.2.1)
+
+On battery (especially with the lid closed) macOS enters **Maintenance Sleep** every
+few minutes and tears down live TCP sessions. In-flight swarm requests die with
+`other side closed` / `Headers Timeout` errors and subagents abort mid-task.
+
+**Keep-Awake** fixes this at the OS level:
+
+- While any OpenCode assistant stream is active, Guardian holds a `caffeinate -ism`
+  power assertion — the Mac will not sleep, and sockets stay alive.
+- 120 seconds after the last stream finishes, the assertion is **automatically released**
+  so an idle Mac still sleeps normally (no battery drain while you're away).
+- No `sudo` required; the assertion dies with Guardian and can never outlive it.
+
+```bash
+oc keep-awake on     # enable (shown in oc status)
+oc keep-awake        # show current status + whether assertion is held
+oc keep-awake off    # disable
+```
+
+Toggle is persisted in `~/.opencode_guardian/config.json` (`"keep_awake": true`).
