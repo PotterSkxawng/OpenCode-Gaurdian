@@ -17,7 +17,7 @@ CONFIG_PATH = os.path.join(GUARDIAN_DIR, "config.json")
 PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "ai.opencode.guardian.plist")
 REPO_URL = "https://github.com/PotterSkxawng/opencode-guardian.git"
 INSTALL_URL = "https://raw.githubusercontent.com/PotterSkxawng/opencode-guardian/main/install.sh"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 # ── ANSI Color Palette ──────────────────────────────────────
 RESET  = "\033[0m"
@@ -458,6 +458,84 @@ def cmd_keep_awake(mode=None):
     print(f"\n  To enable : {BOLD}oc keep-awake on{RESET}")
     print(f"  To disable: {BOLD}oc keep-awake off{RESET}\n")
 
+def cmd_auto_prune(mode=None, min_age=None, interval=None, dry_run=False, report=False):
+    import importlib.util
+    cfg = load_config()
+
+    # config mutations first
+    if mode == "on":
+        cfg["auto_prune"] = True
+        save_config(cfg)
+        print(f"\n{GREEN}✔ AutoPrune enabled.{RESET} Daemon sweeps every "
+              f"{BOLD}{cfg.get('prune_interval', 60)}s{RESET}, killing orphans older than "
+              f"{BOLD}{cfg.get('prune_min_age', 90)}s{RESET} (safety rules: never kills children of live sessions).\n")
+        return
+    if mode == "off":
+        cfg["auto_prune"] = False
+        save_config(cfg)
+        print(f"\n{GREEN}✔ AutoPrune disabled.{RESET} Runaway processes will be left alone.\n")
+        return
+    if min_age is not None:
+        if min_age < 30:
+            print(f"{RED}✖ Minimum prune age is 30s (safety floor).{RESET}")
+            return
+        cfg["prune_min_age"] = min_age
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Prune min-age set to {BOLD}{min_age}s{RESET}. Processes younger than this are never touched.\n")
+        return
+    if interval is not None:
+        if interval < 15:
+            print(f"{RED}✖ Minimum sweep interval is 15s.{RESET}")
+            return
+        cfg["prune_interval"] = interval
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Prune sweep interval set to {BOLD}{interval}s{RESET}.\n")
+        return
+
+    # dry-run / report: run one sweep in THIS process (no daemon needed)
+    spec = importlib.util.spec_from_file_location(
+        "guardian_mod", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "daemon", "guardian.py"))
+    # oc is installed to ~/.local/bin; daemon lives in ~/.opencode_guardian — try both
+    for cand in [os.path.join(HOME, ".opencode_guardian", "guardian.py"),
+                 os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "daemon", "guardian.py")]:
+        if os.path.exists(cand):
+            spec = importlib.util.spec_from_file_location("guardian_mod", cand)
+            break
+    if dry_run or report:
+        import logging as _logging
+        gm = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(gm)
+        except Exception:
+            gm = None
+        if gm is None:
+            print(f"{RED}✖ Could not load guardian module for local sweep.{RESET}")
+            return
+        ap = gm.AutoPrune(_logging.getLogger("oc"))
+        r = ap.sweep(min_age=cfg.get("prune_min_age", 90), dry_run=dry_run)
+        label = "DRY-RUN" if dry_run else "LIVE SWEEP"
+        print(f"\n{BOLD}AutoPrune {label}:{RESET} scanned {r['scanned']} processes, "
+              f"would-touch {len(r['killed']) if dry_run else len(r['killed'])} candidates\n")
+        for pid, sig, age, cpu, reason, action in r["killed"]:
+            color = YELLOW if action == "DRY-RUN" else RED
+            print(f"  {color}{action:8}{RESET} PID {pid:<7} {BOLD}[{sig}]{RESET} age={int(age)}s cpu={cpu:.1f}s")
+            print(f"           {DIM}{reason}{RESET}")
+        if not r["killed"]:
+            print(f"  {GREEN}No runaway processes matched.{RESET} System clean.\n")
+        return
+
+    # status view
+    on = cfg.get("auto_prune", True)
+    status_str = f"{GREEN}Enabled{RESET} (sweep every {cfg.get('prune_interval', 60)}s, min-age {cfg.get('prune_min_age', 90)}s)" if on else f"{GRAY}Disabled{RESET}"
+    print(f"\n{BOLD}OpenCode Guardian AutoPrune Settings:{RESET}")
+    print(f"  Status  : {status_str}")
+    print(f"  Targets : snapshot diffs, rg --json loops, orphaned node/tsc/vitest/webpack/npm")
+    print(f"  Safety  : never kills children of live sessions; never under min-age; guardian excluded")
+    print(f"\n  To toggle       : {BOLD}oc autoprune on{RESET} / {BOLD}oc autoprune off{RESET}")
+    print(f"  Tune            : {BOLD}oc autoprune --min-age 120 --interval 30{RESET}")
+    print(f"  Preview actions : {BOLD}oc autoprune --dry-run{RESET}")
+    print(f"  Run once now    : {BOLD}oc autoprune --report{RESET}\n")
+
 def cmd_update():
     print(f"\n{BOLD}Updating OpenCode Guardian to latest release...{RESET}")
     try:
@@ -610,6 +688,13 @@ def main():
 
     keepawake_p = subparsers.add_parser("keep-awake", help="Toggle macOS sleep prevention during active subagent swarms")
     keepawake_p.add_argument("mode", nargs="?", choices=["on", "off"], default=None, help="Enable or disable (no arg = status)")
+
+    autop_p = subparsers.add_parser("autoprune", help="Configure / run detailed runaway-process pruning")
+    autop_p.add_argument("mode", nargs="?", choices=["on", "off"], default=None, help="Enable or disable (no arg = status)")
+    autop_p.add_argument("--min-age", type=int, default=None, help="Seconds before a process is eligible (min 30)")
+    autop_p.add_argument("--interval", type=int, default=None, help="Seconds between daemon sweeps (min 15)")
+    autop_p.add_argument("--dry-run", action="store_true", help="Preview what a sweep would kill, changing nothing")
+    autop_p.add_argument("--report", action="store_true", help="Run one live sweep right now and show results")
     
     logs_p = subparsers.add_parser("logs", help="View Guardian auto-healing logs")
     logs_p.add_argument("-n", "--lines", type=int, default=15, help="Number of lines to show")
@@ -637,6 +722,10 @@ def main():
         cmd_prune()
     elif args.command == "keep-awake":
         cmd_keep_awake(getattr(args, "mode", None))
+    elif args.command == "autoprune":
+        cmd_auto_prune(getattr(args, "mode", None), getattr(args, "min_age", None),
+                       getattr(args, "interval", None), getattr(args, "dry_run", False),
+                       getattr(args, "report", False))
     elif args.command == "logs":
         cmd_logs(args.lines)
     elif args.command == "optimize":

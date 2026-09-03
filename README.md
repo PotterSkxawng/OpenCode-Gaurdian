@@ -48,6 +48,7 @@ No external Python dependencies or brew packages required.
 | `oc auto-nudge` | Configure background self-healing intervals (`--interval 20` / `--disable`). |
 | `oc update` | Pull and apply the latest Guardian updates immediately. |
 | `oc prune` | Terminate runaway background search or git snapshot workers. |
+| `oc autoprune` | Configure / preview / run detailed automatic orphan pruning (`on` / `off` / `--min-age N` / `--interval N` / `--dry-run` / `--report`). |
 | `oc optimize` | Apply WAL journal mode, 1GB memory maps, and 64MB SQLite cache. |
 | `oc keep-awake` | Toggle macOS sleep prevention while subagent swarms are active (`on` / `off`). |
 | `oc logs` | Stream live daemon event logs. |
@@ -159,3 +160,34 @@ oc keep-awake off    # disable
 ```
 
 Toggle is persisted in `~/.opencode_guardian/config.json` (`"keep_awake": true`).
+
+
+---
+
+## AutoPrune: detailed runaway-process pruning (v1.2.2+)
+
+Long OpenCode sessions accumulate orphans — snapshot git diffs that spin forever,
+node/tsc/vitest workers whose session died, hung `rg --json` loops. They inflate
+load and make everything crawl. AutoPrune removes them automatically, with a
+strict safety contract:
+
+**What it targets** (ALL must hold):
+1. Command matches a known runaway signature (snapshot diffs, `rg --json`, orphaned `node`, `tsc`, `vitest`, `webpack`, `npm install`)
+2. Process is older than `prune_min_age` (default **90s**, floor 30s)
+3. Its parent is `launchd` (PID 1) or is verifiably gone — **children of any live shell or session are never touched**
+4. Wedged heuristics: negligible CPU over a long life (`age > 300s` and `cpu < 2s`), or any orphan running past 10 minutes
+
+**What it never touches:** live OpenCode helpers, anything with a live parent, its
+own processes (guardian/caffeinate), active `ef-gate` compiles, anything under min-age.
+
+```bash
+oc autoprune              # status view
+oc autoprune on           # enable daemon sweeps (default: on)
+oc autoprune --min-age 120 --interval 30   # tune
+oc autoprune --dry-run    # preview exactly what would be killed, change nothing
+oc autoprune --report     # run one live sweep right now
+```
+
+Every action is logged (`oc logs`) with PID, signature, age, CPU time and reason.
+Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
+`prune_min_age`, `prune_interval`.

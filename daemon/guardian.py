@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.2 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.2.2 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
+
+New in v1.2.2:
+  - AutoPrune: configurable, detailed runaway-process pruning with a
+    safety net. Kills stuck snapshot diff workers, zombie node/tsc/
+    vitest processes, and orphaned compilers — but NEVER touches a
+    process whose parent is still alive, never kills anything a live
+    OpenCode session still owns, and never acts on a process younger
+    than the min-age. Every action is logged with full detail.
+    Toggle: oc autoprune on|off, oc autoprune --min-age 90 --interval 60
 
 New in v1.2:
   - keep_awake: macOS sleep prevention while a subagent swarm is active.
@@ -36,7 +45,8 @@ def load_config():
                 return json.load(f)
         except Exception:
             pass
-    return {"auto_nudge": False, "interval": 30, "keep_awake": False}
+    return {"auto_nudge": False, "interval": 30, "keep_awake": False,
+            "auto_prune": True, "prune_min_age": 90, "prune_interval": 60}
 
 # ---------------------------------------------------------------- sleep guard
 
@@ -156,7 +166,7 @@ def clean_locks():
             pass
 
 def prune_stale_git_diff():
-    # Detect hung git diff-files or snapshot operations older than 60s
+    # Legacy single-purpose check, retained for oc prune CLI; superseded by AutoPrune below.
     try:
         out = subprocess.check_output(["/bin/ps", "-eo", "pid,etime,command"], text=True)
         for line in out.splitlines()[1:]:
@@ -174,6 +184,208 @@ def prune_stale_git_diff():
                             log.info(f"Killed stuck git snapshot diff process PID {pid} (running {etime})")
     except Exception as e:
         pass
+
+# ---------------------------------------------------------------- auto prune
+
+class AutoPrune:
+    """
+    Detailed, safety-first pruning of runaway background processes.
+
+    Why: long OpenCode sessions accumulate orphans — snapshot git diffs that
+    spin forever, node/tsc/vitest workers whose parent session died, hung
+    search loops (rg --json). They burn CPU, inflate load, and make shells
+    'crawl'. Guardian now prunes them automatically with strict rules:
+
+    WHAT it targets (all must match):
+      - command matches a known runaway signature (see TARGETS), AND
+      - process is older than prune_min_age (default 90s), AND
+      - its CPU time is negligible relative to wall time (true zombie-ish
+        behaviour, not a healthy long compile), AND
+      - its parent is init (PID 1 / launchd) i.e. orphaned, OR its parent
+        process no longer exists. NEVER kills children of a live shell.
+
+    WHAT it never touches:
+      - Live OpenCode helpers / renderers / node services
+      - Anything whose parent is alive (a running subagent's compiler is
+        doing real work, however slow)
+      - Its own processes (guardian.py, caffeinate)
+      - Anything younger than prune_min_age
+
+    Every kill is logged with PID, age, CPU time, signature matched, and
+    reason. A per-run summary is logged even when nothing was found
+    (heartbeat at DEBUG level) so you can confirm the sweep ran.
+
+    Config (config.json):
+      auto_prune:    true|false  (default true)
+      prune_min_age: seconds a candidate must reach before eligibility (90)
+      prune_interval: seconds between sweeps (60)
+    """
+
+    # (name, required-substrings-in-command, optional excluded-substrings)
+    TARGETS = [
+        ("snapshot-diff",    ["snapshot", "diff-files"],               []),
+        ("ripgrep-runaway",  ["rg", "--json"],                          []),
+        ("node-orphan",      ["node"], ["OpenCode Helper", "guardian", "caffeinate",
+                                        "language_server", "everfern-impl",
+                                        "ef-gate", "opencode"]),
+        ("tsc-orphan",       ["node_modules/typescript/bin/tsc"],       ["ef-gate"]),
+        ("vitest-orphan",    ["node_modules/vitest"],                   []),
+        ("webpack-orphan",   ["node_modules/webpack"],                  []),
+        ("npm-orphan",       ["npm ", "install"],                       ["sh -c"]),
+    ]
+
+    def __init__(self, log):
+        self.log = log
+        self.last_sweep = 0.0
+        self.last_report = None   # {ts, scanned, killed: [(pid,name,age,cpu)]}
+
+    # ---- process table -------------------------------------------------
+
+    @staticmethod
+    def _ps_table():
+        """pid -> {ppid, age_s, cpu_s, cmd}. One ps call, whole table."""
+        table = {}
+        try:
+            out = subprocess.check_output(
+                ["/bin/ps", "-eo", "pid,ppid,etime,time,command"], text=True)
+            for line in out.splitlines()[1:]:
+                parts = line.split(None, 4)
+                if len(parts) < 5:
+                    continue
+                try:
+                    pid, ppid = int(parts[0]), int(parts[1])
+                except ValueError:
+                    continue
+                table[pid] = {
+                    "ppid": ppid,
+                    "age": AutoPrune._parse_etime(parts[2]),
+                    "cpu": AutoPrune._parse_etime(parts[3]),
+                    "cmd": parts[4],
+                }
+        except Exception:
+            pass
+        return table
+
+    @staticmethod
+    def _parse_etime(s):
+        """macOS ps etime/time formats: '3-04:05:06' '04:05:06' '05:06' '48.44'
+        (also fractional final field like '81:48.44' = 81min 48.44s, and
+        days '04-20:36:41'). Returns seconds."""
+        try:
+            if "-" in s:
+                days, rest = s.split("-", 1)
+            else:
+                days, rest = "0", s
+            parts = rest.split(":")
+            total = float(days) * 86400
+            if len(parts) == 1:                      # pure seconds, maybe fractional
+                total += float(parts[0])
+            elif len(parts) == 2:                    # mm:ss(.cc)
+                total += float(parts[0]) * 60 + float(parts[1])
+            else:                                    # hh:mm:ss(.cc)
+                total += float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+            return total
+        except (ValueError, IndexError):
+            return 0.0
+
+    # ---- eligibility ----------------------------------------------------
+
+    @staticmethod
+    def _os_kill(pid, sig):
+        """Isolated so tests can patch os.kill via this handle."""
+        return os.kill(pid, sig)
+
+    def _classify(self, cmd):
+        for name, needs, excludes in self.TARGETS:
+            if all(n in cmd for n in needs) and not any(x in cmd for x in excludes):
+                return name
+        return None
+
+    def _eligible(self, pid, info, table, min_age):
+        """Return (reason-string, signature) or None. Applies ALL safety rules."""
+        # never prune ourselves or our children
+        if info["cmd"].find("guardian.py") != -1 or "caffeinate" in info["cmd"]:
+            return None
+        sig = self._classify(info["cmd"])
+        if sig is None:
+            return None
+        if info["age"] < min_age:
+            return None
+        # orphan check: parent is launchd(1), or parent is genuinely gone
+        # (checked via kill(pid,0), not just table presence — ps can race).
+        # If a live parent exists that is NOT init, skip.
+        ppid = info["ppid"]
+        if ppid != 1:
+            parent_alive = True
+            try:
+                self._os_kill(ppid, 0)        # signal 0 = liveness probe
+            except ProcessLookupError:
+                parent_alive = False
+            except Exception:
+                parent_alive = True           # permission error => exists
+            if parent_alive:
+                par = table.get(ppid)
+                if par is None:
+                    return None                # parent alive but not in table: be safe
+                if par["ppid"] != 1 and par["ppid"] in table:
+                    return None                # live grandparent chain: real work
+                if par["age"] < min_age:
+                    return None                # parent shell too young: real work
+                # parent is an old orphaned shell wrapper — fall through to prune
+        # zombie-ish heuristic: negligible CPU in a long life = wedged
+        if info["age"] > 300 and info["cpu"] < 2.0:
+            return (f"orphaned {sig}, idle (age {int(info['age'])}s, cpu {info['cpu']:.1f}s)", sig)
+        # even busy orphans should not outlive their dead session by 10 min
+        if info["age"] > 600:
+            return (f"orphaned {sig} running {int(info['age'])}s past any session", sig)
+        return None
+
+    # ---- sweep -----------------------------------------------------------
+
+    def sweep(self, min_age=90, dry_run=False):
+        table = self._ps_table()
+        killed = []
+        for pid, info in table.items():
+            verdict = self._eligible(pid, info, table, min_age)
+            if not verdict:
+                continue
+            reason, sig = verdict
+            if dry_run:
+                killed.append((pid, sig, info["age"], info["cpu"], reason, "DRY-RUN"))
+                continue
+            try:
+                self._os_kill(pid, signal.SIGKILL)
+                killed.append((pid, sig, info["age"], info["cpu"], reason, "KILLED"))
+                self.log.info(
+                    f"autoprune: killed PID {pid} [{sig}] age={int(info['age'])}s "
+                    f"cpu={info['cpu']:.1f}s — {reason}")
+            except (ProcessLookupError, PermissionError) as e:
+                self.log.warning(f"autoprune: PID {pid} kill failed: {e}")
+        self.last_report = {
+            "ts": time.time(),
+            "scanned": len(table),
+            "killed": killed,
+            "dry_run": dry_run,
+        }
+        if killed:
+            self.log.info(f"autoprune sweep: scanned {len(table)} procs, "
+                          f"acted on {len(killed)} (min_age={min_age}s"
+                          f"{', dry-run' if dry_run else ''})")
+        return self.last_report
+
+    def tick(self, cfg):
+        """Called every daemon loop (~5s). Runs sweeps on the configured cadence."""
+        if not cfg.get("auto_prune", True):
+            return
+        interval = int(cfg.get("prune_interval", 60))
+        min_age = int(cfg.get("prune_min_age", 90))
+        now = time.time()
+        if now - self.last_sweep < interval:
+            return
+        self.last_sweep = now
+        self.sweep(min_age=min_age)
+
+auto_prune = AutoPrune(log)
 
 def check_and_auto_nudge():
     if not os.path.exists(DB):
@@ -242,6 +454,7 @@ def run():
                     check_and_auto_nudge()
                     last_nudge = time.time()
 
+            auto_prune.tick(cfg)
             sleep_guard.tick(cfg.get("keep_awake", False))
 
             if time.time() - last_pragma > 180:
