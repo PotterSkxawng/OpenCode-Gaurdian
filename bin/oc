@@ -17,7 +17,7 @@ CONFIG_PATH = os.path.join(GUARDIAN_DIR, "config.json")
 PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "ai.opencode.guardian.plist")
 REPO_URL = "https://github.com/PotterSkxawng/opencode-guardian.git"
 INSTALL_URL = "https://raw.githubusercontent.com/PotterSkxawng/opencode-guardian/main/install.sh"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 # ── ANSI Color Palette ──────────────────────────────────────
 RESET  = "\033[0m"
@@ -402,12 +402,20 @@ def cmd_nudge(target=None, force=False):
     con.close()
     print(f"\n{BOLD}{GREEN}✔ Complete.{RESET} Input unsealed with zero subagent interference.\n")
 
-def cmd_auto_nudge(interval=None, disable=False):
+def cmd_auto_nudge(interval=None, disable=False, after=None):
     cfg = load_config()
     if disable:
         cfg["auto_nudge"] = False
         save_config(cfg)
         print(f"\n{GREEN}✔ Auto-Nudge disabled.{RESET} Sessions will only be nudged when you run 'oc nudge'.\n")
+        return
+    if after is not None:
+        if after < 60:
+            print(f"{RED}✖ Minimum nudge-after is 60 seconds (safety floor).{RESET}")
+            return
+        cfg["nudge_after"] = after
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Nudge threshold set to {BOLD}{after}s{RESET} of silence before a session is even eligible.\n")
         return
     if interval is not None:
         if interval < 10:
@@ -418,12 +426,13 @@ def cmd_auto_nudge(interval=None, disable=False):
         save_config(cfg)
         print(f"\n{GREEN}✔ Auto-Nudge enabled!{RESET} Guardian will automatically heal deadlocked sessions every {BOLD}{interval} seconds{RESET}.\n")
         return
-    
+
     status_str = f"{GREEN}Enabled (every {cfg.get('interval', 30)}s){RESET}" if cfg.get("auto_nudge", False) else f"{GRAY}Disabled{RESET}"
     print(f"\n{BOLD}OpenCode Guardian Auto-Nudge Settings:{RESET}")
     print(f"  Status   : {status_str}")
     print(f"  Interval : {cfg.get('interval', 30)} seconds")
-    print(f"\n  To change: {BOLD}oc auto-nudge --interval 20{RESET}")
+    print(f"  Threshold: {cfg.get('nudge_after', 300)}s silence + 2 consecutive confirmations + no fresh running tools")
+    print(f"\n  To change: {BOLD}oc auto-nudge --interval 20 --after 300{RESET}")
     print(f"  To stop  : {BOLD}oc auto-nudge --disable{RESET}\n")
 
 def cmd_keep_awake(mode=None):
@@ -681,6 +690,7 @@ def main():
 
     auto_p = subparsers.add_parser("auto-nudge", help="Configure background automatic healing interval")
     auto_p.add_argument("--interval", "-i", type=int, default=None, help="Set auto-nudge interval in seconds (min 10)")
+    auto_p.add_argument("--after", "-a", type=int, default=None, help="Seconds of silence before eligibility (min 60, default 300)")
     auto_p.add_argument("--disable", action="store_true", help="Disable background auto-nudge")
 
     subparsers.add_parser("update", help="Update OpenCode Guardian to the latest release")
@@ -715,7 +725,7 @@ def main():
     elif args.command == "nudge":
         cmd_nudge(args.target, getattr(args, "force", False))
     elif args.command == "auto-nudge":
-        cmd_auto_nudge(args.interval, args.disable)
+        cmd_auto_nudge(args.interval, args.disable, getattr(args, "after", None))
     elif args.command == "update":
         cmd_update()
     elif args.command == "prune":

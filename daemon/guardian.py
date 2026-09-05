@@ -1,7 +1,19 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.2.2 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.2.3 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
+
+New in v1.2.3:
+  - AutoPrune false-positive fix: processes holding a TCP LISTEN socket are
+    now never pruned (a listener is a server by construction — the old
+    idle-based heuristic was killing healthy idle proxies/dev-servers).
+    Wedged detection is now delta-based (zero CPU movement across a full
+    sweep interval) instead of absolute, so slow compiles are never
+    convicted. First sighting can never kill.
+  - Auto-nudge hardening: 300s silence threshold (was 75s, configurable via
+    nudge_after / oc auto-nudge --after), fresh running tool parts block
+    nudging, 2-consecutive-sweep confirmation required, and provider error
+    objects are now preserved instead of deleted.
 
 New in v1.2.2:
   - AutoPrune: configurable, detailed runaway-process pruning with a
@@ -45,7 +57,7 @@ def load_config():
                 return json.load(f)
         except Exception:
             pass
-    return {"auto_nudge": False, "interval": 30, "keep_awake": False,
+    return {"auto_nudge": False, "interval": 30, "nudge_after": 300, "keep_awake": False,
             "auto_prune": True, "prune_min_age": 90, "prune_interval": 60}
 
 # ---------------------------------------------------------------- sleep guard
@@ -208,8 +220,16 @@ class AutoPrune:
       - Live OpenCode helpers / renderers / node services
       - Anything whose parent is alive (a running subagent's compiler is
         doing real work, however slow)
+      - Anything holding a TCP LISTEN socket — a listener is a server by
+        construction (proxies, dev servers, watchers), never a runaway,
+        no matter how idle it looks (v1.2.3 fix)
       - Its own processes (guardian.py, caffeinate)
       - Anything younger than prune_min_age
+      - Anything seen for the first time this sweep (conviction requires
+        zero CPU movement across a full sweep interval)
+      - Anything whose CPU counter moved since the previous sweep (a slow
+        compile is still working; only zero-movement across a full sweep
+        interval counts as wedged — first sighting can never convict)
 
     Every kill is logged with PID, age, CPU time, signature matched, and
     reason. A per-run summary is logged even when nothing was found
@@ -238,6 +258,8 @@ class AutoPrune:
         self.log = log
         self.last_sweep = 0.0
         self.last_report = None   # {ts, scanned, killed: [(pid,name,age,cpu)]}
+        self._cpu_seen = {}       # pid -> (cpu_seconds, wall_time) for wedged-detection
+        self._listen_cached = (0.0, set())  # (wall_time, pid set) refreshed per sweep
 
     # ---- process table -------------------------------------------------
 
@@ -295,16 +317,60 @@ class AutoPrune:
         """Isolated so tests can patch os.kill via this handle."""
         return os.kill(pid, sig)
 
+    @staticmethod
+    def _listen_pids():
+        """PIDs currently holding a TCP LISTEN socket.
+
+        A listener is a server by construction (proxies, dev servers, file
+        watchers with dashboards) — idleness is its normal state, never
+        evidence of being wedged. Uses one lsof call; fail-open (empty set)
+        with no exception leakage.
+        """
+        out = set()
+        try:
+            txt = subprocess.check_output(
+                ["/usr/sbin/lsof", "-iTCP", "-sTCP:LISTEN", "-Pn", "-n"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10)
+            for line in txt.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] != "COMMAND":
+                    try:
+                        out.add(int(parts[1]))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+        return out
+
+    def _cpu_delta(self, pid, cpu_now):
+        """CPU seconds consumed since the previous sweep; None on first
+        sighting, on PID reuse (counter went backwards), or on stale data
+        (>15 min gap) — all cases where we must NOT convict."""
+        now = time.time()
+        prev = self._cpu_seen.get(pid)
+        self._cpu_seen[pid] = (cpu_now, now)
+        if prev is None:
+            return None
+        prev_cpu, prev_ts = prev
+        if now - prev_ts > 900 or cpu_now < prev_cpu:
+            return None
+        return max(0.0, cpu_now - prev_cpu)
+
     def _classify(self, cmd):
         for name, needs, excludes in self.TARGETS:
             if all(n in cmd for n in needs) and not any(x in cmd for x in excludes):
                 return name
         return None
 
-    def _eligible(self, pid, info, table, min_age):
+    def _eligible(self, pid, info, table, min_age, listeners=None):
         """Return (reason-string, signature) or None. Applies ALL safety rules."""
         # never prune ourselves or our children
         if info["cmd"].find("guardian.py") != -1 or "caffeinate" in info["cmd"]:
+            return None
+        # a process holding a LISTEN socket is a server by construction —
+        # idleness is normal, never evidence of wedging (v1.2.3 fix: was
+        # killing healthy idle proxies/dev-servers on exactly this signal)
+        if listeners is not None and pid in listeners:
             return None
         sig = self._classify(info["cmd"])
         if sig is None:
@@ -332,9 +398,13 @@ class AutoPrune:
                 if par["age"] < min_age:
                     return None                # parent shell too young: real work
                 # parent is an old orphaned shell wrapper — fall through to prune
-        # zombie-ish heuristic: negligible CPU in a long life = wedged
-        if info["age"] > 300 and info["cpu"] < 2.0:
-            return (f"orphaned {sig}, idle (age {int(info['age'])}s, cpu {info['cpu']:.1f}s)", sig)
+        # wedged heuristic: an orphan that consumed ~no CPU since our previous
+        # sweep is stuck, not working. First sighting can never convict, and a
+        # slow-but-moving compile is never convicted (v1.2.3 fix: the old
+        # absolute cpu<2.0 rule killed slow compiles and idle servers alike).
+        delta = self._cpu_delta(pid, info["cpu"])
+        if delta is not None and delta < 0.5:
+            return (f"orphaned {sig}, wedged (age {int(info['age'])}s, +{delta:.1f}s cpu since last sweep)", sig)
         # even busy orphans should not outlive their dead session by 10 min
         if info["age"] > 600:
             return (f"orphaned {sig} running {int(info['age'])}s past any session", sig)
@@ -344,9 +414,16 @@ class AutoPrune:
 
     def sweep(self, min_age=90, dry_run=False):
         table = self._ps_table()
+        listeners = self._listen_pids()
+        # bound the cpu baseline map (PIDs recycle; drop entries unseen 15+ min)
+        try:
+            now = time.time()
+            self._cpu_seen = {p: v for p, v in self._cpu_seen.items() if now - v[1] < 900}
+        except Exception:
+            pass
         killed = []
         for pid, info in table.items():
-            verdict = self._eligible(pid, info, table, min_age)
+            verdict = self._eligible(pid, info, table, min_age, listeners)
             if not verdict:
                 continue
             reason, sig = verdict
@@ -387,49 +464,96 @@ class AutoPrune:
 
 auto_prune = AutoPrune(log)
 
-def check_and_auto_nudge():
+# Consecutive-eligibility votes for auto-nudge stability (mid -> count).
+# A session must look deadlocked on BACK-TO-BACK sweeps before we touch it,
+# so one slow poll can never condemn a merely-quiet session (v1.2.3 fix).
+_nudge_votes = {}
+
+def check_and_auto_nudge(cfg=None):
+    cfg = cfg or {}
+    # Seconds of total silence before a session is even eligible (was: hardcoded
+    # 75s — too eager for slow compiles, queued proxy waits, and big tool runs).
+    try:
+        threshold = int(cfg.get("nudge_after", 300))
+        if threshold < 60:
+            threshold = 60
+    except (TypeError, ValueError):
+        threshold = 300
     if not os.path.exists(DB):
         return
     try:
         now = int(time.time() * 1000)
         con = sqlite3.connect(DB, timeout=3)
         cur = con.cursor()
-        
+
         # Check uncompleted messages
         rows = cur.execute("""
             SELECT DISTINCT s.id, m.id, m.time_created
             FROM session s
             JOIN message m ON m.session_id = s.id
-            WHERE json_extract(m.data,'$.role')='assistant' 
+            WHERE json_extract(m.data,'$.role')='assistant'
               AND json_extract(m.data,'$.time.completed') IS NULL
         """).fetchall()
-        
+
+        eligible = []
         for sid, mid, msg_time in rows:
-            # Check last part timestamp
-            last_part = cur.execute("SELECT time_created FROM part WHERE session_id=? ORDER BY time_created DESC LIMIT 1", (sid,)).fetchone()
-            last_activity = max(msg_time, last_part[0]) if (last_part and last_part[0]) else msg_time
+            # Freshness spans BOTH created and updated stamps: a long tool run
+            # that only bumps time_updated still counts as alive.
+            prow = cur.execute(
+                "SELECT max(time_created), max(time_updated) FROM part WHERE session_id=?",
+                (sid,)).fetchone()
+            last_activity = msg_time
+            if prow:
+                for ts in prow:
+                    if ts and ts > last_activity:
+                        last_activity = ts
             elapsed_sec = (now - last_activity) / 1000
-            
+            if elapsed_sec <= threshold:
+                continue
+
+            # A RUNNING tool part newer than the threshold means work may still
+            # be in flight (slow compile, queued model call) — never condemn it.
+            # (ifnull guards: scalar max() goes NULL if either side is NULL.)
+            running = cur.execute("""
+                SELECT count(*) FROM part
+                WHERE session_id=? AND json_extract(data,'$.state.status')='running'
+                  AND max(ifnull(time_created,0), ifnull(time_updated,0)) > ?
+            """, (sid, now - threshold * 1000)).fetchone()[0]
+            if running:
+                continue
+
             # Check active children
             active_children = cur.execute("""
                 SELECT count(*) FROM session s
                 JOIN message m ON m.session_id = s.id
-                WHERE s.parent_id=? AND json_extract(m.data, '$.role')='assistant' 
+                WHERE s.parent_id=? AND json_extract(m.data, '$.role')='assistant'
                   AND json_extract(m.data, '$.time.completed') IS NULL
             """, (sid,)).fetchone()[0]
-            
-            if active_children == 0 and elapsed_sec > 75:
-                # Deadlocked session!
-                raw = cur.execute("SELECT data FROM message WHERE id=?", (mid,)).fetchone()
-                if raw:
-                    data = json.loads(raw[0])
-                    data.setdefault("time", {})["completed"] = now
-                    data["finish"] = "stop"
-                    if "error" in data:
-                        del data["error"]
-                    cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), mid))
-                    log.info(f"Auto-nudged deadlocked session {sid} (inactive for {int(elapsed_sec)}s)")
-        
+            if active_children == 0:
+                eligible.append((sid, mid, elapsed_sec))
+
+        # Stability gate: act only on sessions eligible on 2 consecutive runs.
+        # Rebuild the vote map from scratch so cleared conditions reset counts.
+        global _nudge_votes
+        new_votes = {}
+        for sid, mid, elapsed_sec in eligible:
+            votes = _nudge_votes.get(mid, 0) + 1
+            if votes < 2:
+                new_votes[mid] = votes
+                continue
+            raw = cur.execute("SELECT data FROM message WHERE id=?", (mid,)).fetchone()
+            if raw:
+                data = json.loads(raw[0])
+                data.setdefault("time", {})["completed"] = now
+                data["finish"] = "stop"
+                # NOTE (v1.2.3): the error object is PRESERVED, never deleted —
+                # hiding failures is what made nudged sessions lie about why
+                # they stopped.
+                cur.execute("UPDATE message SET data=? WHERE id=?", (json.dumps(data), mid))
+                log.info(f"Auto-nudged deadlocked session {sid} "
+                         f"(inactive for {int(elapsed_sec)}s, confirmed on 2 consecutive sweeps)")
+        _nudge_votes = new_votes
+
         con.commit()
         con.close()
     except Exception as e:
@@ -451,7 +575,7 @@ def run():
             if cfg.get("auto_nudge", False):
                 interval = cfg.get("interval", 30)
                 if time.time() - last_nudge >= interval:
-                    check_and_auto_nudge()
+                    check_and_auto_nudge(cfg)
                     last_nudge = time.time()
 
             auto_prune.tick(cfg)

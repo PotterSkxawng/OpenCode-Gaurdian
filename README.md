@@ -191,3 +191,21 @@ oc autoprune --report     # run one live sweep right now
 Every action is logged (`oc logs`) with PID, signature, age, CPU time and reason.
 Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 `prune_min_age`, `prune_interval`.
+
+---
+
+## v1.2.3 safety fixes
+
+**AutoPrune no longer kills idle servers.** The old idle heuristic mistook
+healthy-but-quiet processes (proxies, dev servers) for wedged orphans. Two
+fixes, neither of which weakens true-positive detection:
+1. Any process holding a TCP **LISTEN** socket is skipped — a listener is a
+   server by construction.
+2. Wedged detection is now **delta-based**: a process must show ~zero CPU
+   movement *across a full sweep interval* (first sighting can never convict),
+   instead of low absolute CPU. Slow compiles keep working untouched.
+
+**Auto-nudge no longer condemns quiet sessions.** Threshold raised 75s → 300s
+(tunable: `oc auto-nudge --after N`, floor 60s), sessions with freshly-updated
+*running* tool parts are skipped, eligibility must hold on **2 consecutive
+sweeps**, and provider `error` objects are now **preserved** instead of deleted.
