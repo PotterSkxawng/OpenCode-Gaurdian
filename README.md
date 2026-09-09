@@ -194,6 +194,15 @@ Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 
 ---
 
+## v1.4.3 digest chains to user messages (bugfix)
+
+Healer digests set `parentID` to the latest message of any role — when that
+was an assistant message the client refused to load the session
+(`Assistant parent is not a user message`, 400). Digests now anchor to the
+latest *user* message; the one bad row repaired in place.
+
+---
+
 ## v1.4.2 terminal parts carry time.end (bugfix)
 
 Closing parked calls without `state.time.end` crashed the client on reload

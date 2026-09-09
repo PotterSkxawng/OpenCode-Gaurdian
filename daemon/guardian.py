@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.4.2 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.4.3 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
 
 New in v1.4.0:
@@ -843,8 +843,11 @@ class ParkedHealer:
                         srow = cur.execute(
                             "SELECT agent FROM session WHERE id=?",
                             (par,)).fetchone()
+                        # parentID must be a USER message — the client validates
+                        # the chain and 400s otherwise (v1.4.3 fix).
                         latest = cur.execute(
                             "SELECT id FROM message WHERE session_id=? "
+                            "AND json_extract(data,'$.role')='user' "
                             "ORDER BY time_created DESC LIMIT 1",
                             (par,)).fetchone()
                         lines = []
