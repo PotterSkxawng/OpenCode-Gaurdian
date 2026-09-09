@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.3.0 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.4.0 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
+
+New in v1.4.0:
+  - Parked-session healer: sessions quiet past heal_after_s with dangling
+    task calls and no live descendants get closed with cause, plus one
+    coroner digest per parent — transcripts intact, nothing deleted, every
+    action in heals.jsonl. Dormant by default (oc heal on); oc heal shows
+    status, --dry-run previews, --run heals now. Ends the silent-parking
+    loop where the UI says running forever.
 
 New in v1.3.0:
   - Swarm-aware AutoPrune: worker-toolchain procs (tsc/vitest/node) whose
@@ -43,7 +51,7 @@ New in v1.2:
     Toggle: oc keep-awake on|off  (or "keep_awake": true in config.json)
 """
 
-import os, sys, time, sqlite3, glob, signal, logging, json, subprocess
+import os, sys, time, sqlite3, glob, signal, logging, json, subprocess, uuid
 from logging.handlers import RotatingFileHandler
 
 HOME = os.path.expanduser("~")
@@ -613,7 +621,244 @@ class AutoPrune:
         self.last_sweep = now
         self.sweep(min_age=min_age, cfg=cfg)
 
+class ParkedHealer:
+    """Detect + heal parked agent sessions (v1.4.0) — ends the silent loop.
+
+    Parked = a session active within heal_max_age_s whose transcript went
+    quiet past heal_after_s while `running` task calls dangle AND no
+    descendant session wrote anything either (a parent awaiting live
+    children is healthy-waiting, never parked). No message-liveness check:
+    parked runs usually ended already (step-finish wrote, or the run died),
+    leaving the parent call dangling — requiring an uncompleted message
+    would miss exactly the parked population. Confirmation requires 2
+    consecutive detections (daemon) or an explicit operator run
+    (oc heal --run).
+
+    Heal, per session: flip dangling *task* parts (never bash/read/edit —
+    a mid-tool worker may still return) to error-with-cause, then write ONE
+    compact coroner digest per parent ([guardian-healer]-tagged assistant
+    note: last-known state + files written). Transcripts are never deleted;
+    every action lands in heals.jsonl. Cold rows render on next UI load but
+    trigger no dispatcher run — the digest is a record for the next live
+    turn to continue from, exactly like a pasted handoff summary.
+
+    Config (config.json): heal_parked (false), heal_interval (300),
+    heal_after_s (1200), heal_max_age_s (86400), heal_digest (true).
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self.last_sweep = 0.0
+        self._votes = {}       # session_id -> consecutive parked detections
+        self.last_report = None
+
+    @staticmethod
+    def _now_ms():
+        return int(time.time() * 1000)
+
+    def detect(self, after_s=1200, max_age_s=86400):
+        """Read-only scan. Returns parked-session dicts, deepest-first."""
+        out = []
+        try:
+            con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
+            cur = con.cursor()
+            cutoff = self._now_ms() - after_s * 1000
+            floor = self._now_ms() - max_age_s * 1000
+            # dangling task calls + active within max age (no message check:
+            # parked runs already ended, leaving the parent call dangling)
+            rows = cur.execute(
+                "SELECT DISTINCT s.id FROM session s JOIN part p ON p.session_id=s.id "
+                "WHERE json_extract(p.data,'$.type')='tool' "
+                "AND json_extract(p.data,'$.tool')='task' "
+                "AND json_extract(p.data,'$.state.status')='running' "
+                "AND s.time_updated > ?", (floor,)).fetchall()
+            for (sid,) in rows:
+                mx = cur.execute(
+                    "SELECT max(time_created) FROM part WHERE session_id=?",
+                    (sid,)).fetchone()[0] or 0
+                if mx > cutoff:
+                    continue
+                dang = cur.execute(
+                    "SELECT count(*) FROM part WHERE session_id=? "
+                    "AND json_extract(data,'$.type')='tool' "
+                    "AND json_extract(data,'$.tool')='task' "
+                    "AND json_extract(data,'$.state.status')='running'",
+                    (sid,)).fetchone()[0]
+                if not dang:
+                    continue
+                # healthy-waiting check: any descendant writing since cutoff?
+                descendant_live = False
+                stack = [r[0] for r in cur.execute(
+                    "SELECT id FROM session WHERE parent_id=?", (sid,))]
+                seen = set()
+                while stack:
+                    c = stack.pop()
+                    if c in seen:
+                        continue
+                    seen.add(c)
+                    w = cur.execute(
+                        "SELECT max(time_created) FROM part WHERE session_id=?",
+                        (c,)).fetchone()[0] or 0
+                    if w and w > cutoff:
+                        descendant_live = True
+                        break
+                    stack += [r[0] for r in cur.execute(
+                        "SELECT id FROM session WHERE parent_id=?", (c,))]
+                if descendant_live:
+                    continue
+                info = cur.execute(
+                    "SELECT parent_id, title, agent, mode FROM session WHERE id=?",
+                    (sid,)).fetchone()
+                out.append({"id": sid, "parent": info[0] if info else None,
+                            "title": (info[1] if info else "")[:80],
+                            "agent": (info[2] if info and len(info) > 2 else None),
+                            "mode": (info[3] if info and len(info) > 3 else None),
+                            "silent_s": int((self._now_ms() - mx) / 1000),
+                            "dangling": dang})
+            con.close()
+        except Exception as e:
+            self.log.warning(f"healer: detect failed: {e}")
+            return []
+        # deepest-first so a pass heals children before their parents
+        parents = {w["parent"] for w in out}
+        out.sort(key=lambda w: (w["id"] in parents, -w["silent_s"]))
+        return out
+
+    def _record(self, rec):
+        try:
+            rec["ts"] = int(time.time())
+            with open(os.path.expanduser("~/.opencode_guardian/heals.jsonl"),
+                      "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        except Exception as e:
+            self.log.warning(f"healer: log write failed: {e}")
+
+    def heal(self, dry_run=True, after_s=1200, digest_on=True, confirmed=False,
+             max_age_s=86400):
+        """Detect and (unless dry_run) heal. Returns a report dict.
+
+        Daemon calls with confirmed=False (2-vote rule applies); oc heal
+        --run passes confirmed=True (the operator is the confirmation).
+        """
+        cands = self.detect(after_s=after_s, max_age_s=max_age_s)
+        for w in cands:
+            self._votes[w["id"]] = self._votes.get(w["id"], 0) + 1
+        for sid in list(self._votes):
+            if sid not in {w["id"] for w in cands}:
+                del self._votes[sid]
+        actionable = [w for w in cands
+                      if confirmed or self._votes.get(w["id"], 0) >= 2]
+        report = {"scanned": len(cands), "actionable": len(actionable),
+                  "healed": [], "dry_run": dry_run}
+        if dry_run or not actionable:
+            return report
+        try:
+            con = sqlite3.connect(DB, timeout=10)
+            cur = con.cursor()
+            for w in actionable:
+                cur.execute(
+                    "UPDATE part SET data=json_set(data,'$.state.status','error','$.state.error',?) "
+                    "WHERE session_id=? AND json_extract(data,'$.type')='tool' "
+                    "AND json_extract(data,'$.tool')='task' "
+                    "AND json_extract(data,'$.state.status')='running'",
+                    (f"Parked: no activity for {w['silent_s']}s and no live "
+                     f"descendants (guardian healer)", w["id"]))
+                report["healed"].append(w["id"])
+                self._votes.pop(w["id"], None)
+                self._record({"action": "mark", "session": w["id"],
+                              "title": w["title"], "silent_s": w["silent_s"],
+                              "dangling": w["dangling"]})
+            con.commit()
+            if digest_on:
+                byparent = {}
+                for w in actionable:
+                    if w["parent"]:
+                        byparent.setdefault(w["parent"], []).append(w)
+                for par, ws in byparent.items():
+                    try:
+                        srow = cur.execute(
+                            "SELECT agent, mode FROM session WHERE id=?",
+                            (par,)).fetchone()
+                        latest = cur.execute(
+                            "SELECT id FROM message WHERE session_id=? "
+                            "ORDER BY time_created DESC LIMIT 1",
+                            (par,)).fetchone()
+                        lines = []
+                        for x in ws:
+                            last = cur.execute(
+                                "SELECT json_extract(data,'$.type'), "
+                                "json_extract(data,'$.tool'), "
+                                "json_extract(data,'$.state.status'), "
+                                "datetime(time_created/1000,'unixepoch','+5 hours','+30 minutes') "
+                                "FROM part WHERE session_id=? "
+                                "ORDER BY time_created DESC LIMIT 3",
+                                (x["id"],)).fetchall()
+                            files = cur.execute(
+                                "SELECT DISTINCT substr(coalesce(json_extract(data,'$.input.file'),"
+                                "json_extract(data,'$.input.path'),''),-80) "
+                                "FROM part WHERE session_id=? "
+                                "AND json_extract(data,'$.type')='tool' "
+                                "AND json_extract(data,'$.tool') IN ('write','edit') LIMIT 8",
+                                (x["id"],)).fetchall()
+                            fles = ", ".join(f[0] for f in files if f[0])
+                            lines.append(
+                                f"- {x['title'][:60]} (quiet {x['silent_s'] // 60}m, "
+                                f"{x['dangling']} dangling calls) last: " +
+                                "; ".join(f"{r[0]}/{r[1] or ''}/{r[2] or ''}@{r[3][11:16]}"
+                                          for r in last) +
+                                (f" files: {fles}" if fles else ""))
+                        now = self._now_ms()
+                        body = ("[guardian-healer] Parked sessions closed (no activity, "
+                                "no live descendants; transcripts intact — re-prompt to "
+                                "resume with this context):\n" + "\n".join(lines))
+                        mdata = {"role": "assistant",
+                                 "agent": (srow[0] if srow else None) or "general",
+                                 "mode": (srow[1] if srow and len(srow) > 1 else None) or "primary",
+                                 "time": {"created": now, "completed": now},
+                                 "finish": "stop"}
+                        if latest:
+                            mdata["parentID"] = latest[0]
+                        mid = "msg_" + uuid.uuid4().hex[:24]
+                        cur.execute(
+                            "INSERT INTO message (id, session_id, time_created, time_updated, data) "
+                            "VALUES (?,?,?,?,?)",
+                            (mid, par, now, now, json.dumps(mdata)))
+                        cur.execute(
+                            "INSERT INTO part (id, session_id, message_id, time_created, time_updated, data) "
+                            "VALUES (?,?,?,?,?,?)",
+                            ("prt_" + mid[4:], par, mid, now, now,
+                             json.dumps({"type": "text", "text": body})))
+                        self._record({"action": "digest", "parent": par,
+                                      "children": len(ws)})
+                    except Exception as e:
+                        self.log.warning(f"healer: digest for {par} failed: {e}")
+            con.commit()
+            con.close()
+        except Exception as e:
+            self.log.warning(f"healer: heal failed: {e}")
+            report["error"] = str(e)
+        return report
+
+    def tick(self, cfg):
+        """Called every daemon loop. Dormant unless heal_parked is true."""
+        if not cfg.get("heal_parked", False):
+            return
+        interval = int(cfg.get("heal_interval", 300))
+        now = time.time()
+        if now - self.last_sweep < interval:
+            return
+        self.last_sweep = now
+        r = self.heal(dry_run=False,
+                      after_s=int(cfg.get("heal_after_s", 1200)),
+                      digest_on=cfg.get("heal_digest", True),
+                      max_age_s=int(cfg.get("heal_max_age_s", 86400)))
+        self.last_report = {"ts": now, **r}
+        if r["healed"]:
+            self.log.warning(f"healer: closed {len(r['healed'])} parked sessions "
+                             f"({len(r['healed']) and r['healed'][0][-8:]}…); digests written")
+
 auto_prune = AutoPrune(log)
+healer = ParkedHealer(log)
 
 # Consecutive-eligibility votes for auto-nudge stability (mid -> count).
 # A session must look deadlocked on BACK-TO-BACK sweeps before we touch it,
@@ -730,6 +975,7 @@ def run():
                     last_nudge = time.time()
 
             auto_prune.tick(cfg)
+            healer.tick(cfg)
             sleep_guard.tick(cfg.get("keep_awake", False))
 
             if time.time() - last_pragma > 180:

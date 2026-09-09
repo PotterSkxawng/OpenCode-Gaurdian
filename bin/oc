@@ -17,7 +17,7 @@ CONFIG_PATH = os.path.join(GUARDIAN_DIR, "config.json")
 PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "ai.opencode.guardian.plist")
 REPO_URL = "https://github.com/PotterSkxawng/opencode-guardian.git"
 INSTALL_URL = "https://raw.githubusercontent.com/PotterSkxawng/opencode-guardian/main/install.sh"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 # ── ANSI Color Palette ──────────────────────────────────────
 RESET  = "\033[0m"
@@ -545,6 +545,65 @@ def cmd_auto_prune(mode=None, min_age=None, interval=None, dry_run=False, report
     print(f"  Preview actions : {BOLD}oc autoprune --dry-run{RESET}")
     print(f"  Run once now    : {BOLD}oc autoprune --report{RESET}\n")
 
+def cmd_heal(mode=None, dry_run=False, run=False, after=None):
+    import importlib.util
+    import logging as _logging
+    cfg = load_config()
+    if mode == "on":
+        cfg["heal_parked"] = True
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Parked-session healer enabled.{RESET} Daemon closes sessions quiet past "
+              f"{BOLD}{cfg.get('heal_after_s', 1200)}s{RESET} with dangling task calls (2-vote confirmation).\n")
+        return
+    if mode == "off":
+        cfg["heal_parked"] = False
+        save_config(cfg)
+        print(f"\n{GREEN}✔ Parked-session healer disabled.{RESET} Parked sessions will be left alone.\n")
+        return
+    for cand in [os.path.join(HOME, ".opencode_guardian", "guardian.py"),
+                 os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "daemon", "guardian.py")]:
+        if os.path.exists(cand):
+            spec = importlib.util.spec_from_file_location("guardian_mod", cand)
+            break
+    gm = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(gm)
+    except Exception:
+        gm = None
+    if gm is None or not hasattr(gm, "ParkedHealer"):
+        print(f"{RED}✖ Could not load guardian module (need v1.4.0+).{RESET}")
+        return
+    h = gm.ParkedHealer(_logging.getLogger("oc"))
+    after_s = after or cfg.get("heal_after_s", 1200)
+    if run:
+        r = h.heal(dry_run=False, after_s=after_s,
+                   digest_on=cfg.get("heal_digest", True), confirmed=True)
+        print(f"\n{BOLD}Healer LIVE RUN:{RESET} {len(r['healed'])} parked sessions closed "
+              f"(scanned {r['scanned']} candidates)\n")
+        for sid in r["healed"]:
+            print(f"  {RED}CLOSED{RESET} …{sid[-8:]}")
+        if r.get("error"):
+            print(f"  {RED}error: {r['error']}{RESET}")
+        if not r["healed"]:
+            print(f"  {GREEN}Nothing parked. All quiet sessions have live descendants or fresh writes.{RESET}\n")
+        return
+    if dry_run:
+        r = h.heal(dry_run=True, after_s=after_s)
+        print(f"\n{BOLD}Healer DRY-RUN:{RESET} {r['actionable'] or r['scanned']} of {r['scanned']} candidates "
+              f"would be closed (nothing changed)\n")
+        return
+    # status view
+    cands = h.detect(after_s=after_s)
+    on = cfg.get("heal_parked", False)
+    status_str = f"{GREEN}Enabled{RESET} (closes sessions quiet past {cfg.get('heal_after_s', 1200)}s)" if on else f"{GRAY}Disabled{RESET}"
+    print(f"\n{BOLD}Parked-Session Healer:{RESET} {status_str}")
+    print(f"  Parked now: {BOLD}{len(cands)}{RESET} (quiet past {after_s}s, dangling task calls, no live descendants)")
+    for w in cands[:15]:
+        print(f"    …{w['id'][-8:]} quiet={w['silent_s'] // 60}m dangling={w['dangling']} :: {w['title'][:60]}")
+    if len(cands) > 15:
+        print(f"    …and {len(cands) - 15} more")
+    print(f"\n  To heal now   : {BOLD}oc heal --run{RESET}\n  To preview      : {BOLD}oc heal --dry-run{RESET}\n  Daemon toggle   : {BOLD}oc heal on{RESET} / {BOLD}oc heal off{RESET}\n")
+
 def cmd_update():
     print(f"\n{BOLD}Updating OpenCode Guardian to latest release...{RESET}")
     try:
@@ -705,6 +764,12 @@ def main():
     autop_p.add_argument("--interval", type=int, default=None, help="Seconds between daemon sweeps (min 15)")
     autop_p.add_argument("--dry-run", action="store_true", help="Preview what a sweep would kill, changing nothing")
     autop_p.add_argument("--report", action="store_true", help="Run one live sweep right now and show results")
+
+    heal_p = subparsers.add_parser("heal", help="Detect / close silently-parked agent sessions")
+    heal_p.add_argument("mode", nargs="?", choices=["on", "off"], default=None, help="Enable or disable daemon healing (no arg = status)")
+    heal_p.add_argument("--dry-run", action="store_true", help="Preview what would be closed, changing nothing")
+    heal_p.add_argument("--run", action="store_true", help="Close parked sessions right now (operator-confirmed)")
+    heal_p.add_argument("--after", type=int, default=None, help="Quiet-seconds threshold for this run (default 1200)")
     
     logs_p = subparsers.add_parser("logs", help="View Guardian auto-healing logs")
     logs_p.add_argument("-n", "--lines", type=int, default=15, help="Number of lines to show")
@@ -736,6 +801,9 @@ def main():
         cmd_auto_prune(getattr(args, "mode", None), getattr(args, "min_age", None),
                        getattr(args, "interval", None), getattr(args, "dry_run", False),
                        getattr(args, "report", False))
+    elif args.command == "heal":
+        cmd_heal(getattr(args, "mode", None), getattr(args, "dry_run", False),
+                 getattr(args, "run", False), getattr(args, "after", None))
     elif args.command == "logs":
         cmd_logs(args.lines)
     elif args.command == "optimize":

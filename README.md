@@ -194,6 +194,26 @@ Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 
 ---
 
+## v1.4.0 parked-session healer
+
+**Silently-parked agents get closed with cause instead of saying `running`
+forever.** A session quiet past `heal_after_s` (default 20 min) with dangling
+task calls and no live descendants is parked — its run handle leaked, and no
+completion will ever arrive. The healer flips the dangling calls to
+error-with-cause and writes one coroner digest per parent (last-known state +
+files written). Transcripts intact, nothing deleted, every action in
+`heals.jsonl`. Dormant by default; parents awaiting live children are never
+touched (healthy-waiting check).
+
+```bash
+oc heal               # status: how many parked right now
+oc heal --dry-run     # preview what would be closed
+oc heal --run         # close them now (operator-confirmed)
+oc heal on            # daemon heals automatically (2-vote confirmation)
+```
+
+---
+
 ## v1.3.0 swarm-aware pruning
 
 **AutoPrune no longer murders live swarm tools.** Workers deliberately detach
