@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.2.3 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.3.0 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
+
+New in v1.3.0:
+  - Swarm-aware AutoPrune: worker-toolchain procs (tsc/vitest/node) whose
+    cwd sits inside a recently-active session directory are session-owned —
+    detachment is deliberate, not abandonment. Owned procs need 3
+    consecutive quiet sweeps to convict (bursty compilers idle that long
+    under load), the 10-minute busy cap never applies (2-hour grace
+    instead), kills go SIGTERM-first so workers flush .exit files, and
+    every kill is appended to kills.jsonl with cwd and ownership, so a
+    murdered tool is visible instead of a silently parked agent.
+    Config: prune_votes, prune_session_window_s, prune_session_grace_s.
 
 New in v1.2.3:
   - AutoPrune false-positive fix: processes holding a TCP LISTEN socket are
@@ -216,6 +227,16 @@ class AutoPrune:
       - its parent is init (PID 1 / launchd) i.e. orphaned, OR its parent
         process no longer exists. NEVER kills children of a live shell.
 
+    v1.3.0 swarm-awareness: workers deliberately detach long gates, so
+    ppid==1 is not abandonment for compiler/test procs. A worker-toolchain
+    proc whose cwd sits inside a recently-active session directory is
+    session-owned: it needs `prune_votes` CONSECUTIVE quiet sweeps (bursty
+    compilers idle that long under load), the 10-minute busy cap never
+    applies, only the long `prune_session_grace_s`. Owned kills go
+    SIGTERM-first (clean exits write the .exit files workers poll on) and
+    every kill — TERM or KILL — is appended to kills.jsonl with cwd and
+    ownership, so murdered tools are visible instead of silent.
+
     WHAT it never touches:
       - Live OpenCode helpers / renderers / node services
       - Anything whose parent is alive (a running subagent's compiler is
@@ -239,15 +260,22 @@ class AutoPrune:
       auto_prune:    true|false  (default true)
       prune_min_age: seconds a candidate must reach before eligibility (90)
       prune_interval: seconds between sweeps (60)
+      prune_votes:   consecutive quiet sweeps to convict session-owned (3)
+      prune_session_window_s: session-dir freshness window (900)
+      prune_session_grace_s:  max age for session-owned procs (7200)
     """
 
     # (name, required-substrings-in-command, optional excluded-substrings)
+    # NOTE (v1.3.0): tsc/vitest worker procs fall through to their specific
+    # rules (not node-orphan) so kill records name the real toolchain.
     TARGETS = [
         ("snapshot-diff",    ["snapshot", "diff-files"],               []),
         ("ripgrep-runaway",  ["rg", "--json"],                          []),
         ("node-orphan",      ["node"], ["OpenCode Helper", "guardian", "caffeinate",
                                         "language_server", "everfern-impl",
-                                        "ef-gate", "opencode"]),
+                                        "ef-gate", "opencode",
+                                        "node_modules/typescript/bin/tsc",
+                                        "vitest/dist/workers"]),
         ("tsc-orphan",       ["node_modules/typescript/bin/tsc"],       ["ef-gate"]),
         ("vitest-orphan",    ["node_modules/vitest"],                   []),
         ("webpack-orphan",   ["node_modules/webpack"],                  []),
@@ -259,6 +287,9 @@ class AutoPrune:
         self.last_sweep = 0.0
         self.last_report = None   # {ts, scanned, killed: [(pid,name,age,cpu)]}
         self._cpu_seen = {}       # pid -> (cpu_seconds, wall_time) for wedged-detection
+        self._wedge_votes = {}    # pid -> consecutive wedged-sweep count (v1.3.0)
+        self._termed = {}         # pid -> first-SIGTERM wall time (v1.3.0 grace)
+        self._sess_cache = (0.0, [])  # (wall_time, live session dirs) (v1.3.0)
         self._listen_cached = (0.0, set())  # (wall_time, pid set) refreshed per sweep
 
     # ---- process table -------------------------------------------------
@@ -342,6 +373,82 @@ class AutoPrune:
             pass
         return out
 
+    # ---- session ownership (v1.3.0) --------------------------------------
+    # Workers deliberately detach long gates (start_new_session) so harness
+    # kills can't take them down — ppid==1 is therefore NOT evidence of
+    # abandonment for compiler/test processes. Ownership is decided by cwd:
+    # a worker-toolchain proc whose cwd sits inside a recently-active session
+    # directory is session-owned and gets votes + grace instead of one-vote
+    # conviction (which murdered live gates and parked their agents silent).
+
+    WORKER_SIGS = ("tsc-orphan", "vitest-orphan", "webpack-orphan",
+                   "node-orphan", "npm-orphan")
+
+    def _proc_cwd(self, pid):
+        """Working directory of pid via lsof; None if unknowable (fail-open)."""
+        try:
+            out = subprocess.check_output(
+                ["/usr/sbin/lsof", "-p", str(pid), "-d", "cwd", "-Fn"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10)
+            for line in out.splitlines():
+                if line.startswith("n/"):
+                    return line[1:]
+        except Exception:
+            pass
+        return None
+
+    def _live_session_dirs(self, window_s=900):
+        """Distinct session directories touched within window_s (read-only).
+
+        Cached 60s. Fail-open: on DB error returns [] (legacy behaviour)
+        but says so out loud."""
+        now = time.time()
+        if now - self._sess_cache[0] < 60:
+            return self._sess_cache[1]
+        dirs = []
+        try:
+            con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=3)
+            rows = con.execute(
+                "SELECT DISTINCT directory FROM session WHERE time_updated > ?",
+                (int((now - window_s) * 1000),)).fetchall()
+            con.close()
+            dirs = [r[0] for r in rows if r and r[0]]
+        except Exception as e:
+            self.log.warning(f"autoprune: session-dir lookup failed ({e}) — "
+                             f"ownership check disabled this sweep")
+        self._sess_cache = (now, dirs)
+        return dirs
+
+    def _session_owned(self, pid, info, sig, live_dirs):
+        """True when a worker-toolchain proc serves a live session."""
+        if sig not in self.WORKER_SIGS or not live_dirs:
+            return False
+        cwd = self._proc_cwd(pid)
+        if not cwd:
+            return False
+        info["_cwd"] = cwd  # reuse in the kill record, avoid a second lsof
+        for d in live_dirs:
+            if cwd == d or cwd.startswith(d.rstrip("/") + "/"):
+                return True
+        return False
+
+    def _record_kill(self, pid, sig, info, reason, how, owned):
+        """Append a machine-readable kill record (breaks the silent loop:
+        Hermes/agents can read kills.jsonl and say what died and why)."""
+        try:
+            rec = {"ts": int(time.time()), "pid": pid, "sig": sig,
+                   "age_s": int(info.get("age", 0)),
+                   "cpu_s": round(info.get("cpu", 0.0), 1),
+                   "cmd": (info.get("cmd") or "")[:300],
+                   "cwd": info.get("_cwd"),
+                   "session_owned": bool(owned), "reason": reason,
+                   "signal": how}
+            with open(os.path.expanduser("~/.opencode_guardian/kills.jsonl"),
+                      "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        except Exception as e:
+            self.log.warning(f"autoprune: kill-log write failed: {e}")
+
     def _cpu_delta(self, pid, cpu_now):
         """CPU seconds consumed since the previous sweep; None on first
         sighting, on PID reuse (counter went backwards), or on stale data
@@ -362,8 +469,9 @@ class AutoPrune:
                 return name
         return None
 
-    def _eligible(self, pid, info, table, min_age, listeners=None):
-        """Return (reason-string, signature) or None. Applies ALL safety rules."""
+    def _eligible(self, pid, info, table, min_age, listeners=None,
+                  live_dirs=None, cfg=None):
+        """Return (reason-string, signature, session-owned?) or None."""
         # never prune ourselves or our children
         if info["cmd"].find("guardian.py") != -1 or "caffeinate" in info["cmd"]:
             return None
@@ -398,42 +506,85 @@ class AutoPrune:
                 if par["age"] < min_age:
                     return None                # parent shell too young: real work
                 # parent is an old orphaned shell wrapper — fall through to prune
-        # wedged heuristic: an orphan that consumed ~no CPU since our previous
-        # sweep is stuck, not working. First sighting can never convict, and a
-        # slow-but-moving compile is never convicted (v1.2.3 fix: the old
-        # absolute cpu<2.0 rule killed slow compiles and idle servers alike).
+        # wedged heuristic, swarm-aware (v1.3.0): a session-owned worker proc
+        # needs `prune_votes` CONSECUTIVE quiet sweeps — bursty compilers
+        # (tsc phases, vitest workers between files) idle that long under
+        # load routinely. The 10-minute busy cap never applies to owned
+        # procs (their session is alive, so "past any session" is false by
+        # construction); only the long `prune_session_grace_s` does.
+        votes_needed = int((cfg or {}).get("prune_votes", 3))
+        grace = int((cfg or {}).get("prune_session_grace_s", 7200))
+        owned = self._session_owned(pid, info, sig, live_dirs or [])
         delta = self._cpu_delta(pid, info["cpu"])
         if delta is not None and delta < 0.5:
-            return (f"orphaned {sig}, wedged (age {int(info['age'])}s, +{delta:.1f}s cpu since last sweep)", sig)
+            self._wedge_votes[pid] = self._wedge_votes.get(pid, 0) + 1
+        else:
+            self._wedge_votes.pop(pid, None)
+        votes = self._wedge_votes.get(pid, 0)
+        if owned:
+            if votes >= votes_needed:
+                return (f"session-owned {sig} wedged ({votes} consecutive quiet sweeps, age {int(info['age'])}s, cwd {info.get('_cwd', '?')})", sig, True)
+            if info["age"] > grace:
+                return (f"session-owned {sig} past {grace}s session grace (age {int(info['age'])}s)", sig, True)
+            return None
+        if delta is not None and delta < 0.5:
+            return (f"orphaned {sig}, wedged (age {int(info['age'])}s, +{delta:.1f}s cpu since last sweep)", sig, False)
         # even busy orphans should not outlive their dead session by 10 min
         if info["age"] > 600:
-            return (f"orphaned {sig} running {int(info['age'])}s past any session", sig)
+            return (f"orphaned {sig} running {int(info['age'])}s past any session", sig, False)
         return None
 
     # ---- sweep -----------------------------------------------------------
 
-    def sweep(self, min_age=90, dry_run=False):
+    def sweep(self, min_age=90, dry_run=False, cfg=None):
+        cfg = cfg or {}
         table = self._ps_table()
         listeners = self._listen_pids()
-        # bound the cpu baseline map (PIDs recycle; drop entries unseen 15+ min)
+        live_dirs = self._live_session_dirs(
+            window_s=int(cfg.get("prune_session_window_s", 900)))
+        # bound the pid-keyed maps (PIDs recycle; drop entries unseen 15+ min)
         try:
             now = time.time()
             self._cpu_seen = {p: v for p, v in self._cpu_seen.items() if now - v[1] < 900}
+            self._wedge_votes = {p: v for p, v in self._wedge_votes.items() if p in table}
+            self._termed = {p: v for p, v in self._termed.items() if p in table}
         except Exception:
             pass
         killed = []
         for pid, info in table.items():
-            verdict = self._eligible(pid, info, table, min_age, listeners)
+            verdict = self._eligible(pid, info, table, min_age, listeners,
+                                     live_dirs, cfg)
             if not verdict:
                 continue
-            reason, sig = verdict
+            reason, sig, owned = verdict
             if dry_run:
                 killed.append((pid, sig, info["age"], info["cpu"], reason, "DRY-RUN"))
                 continue
+            # owned procs die gently first: SIGTERM now, re-check next sweep,
+            # SIGKILL only if still eligible past the grace window. Clean
+            # exits let workers write their .exit files, which is what the
+            # polling pattern waits on — SIGKILL-first is what stranded them.
+            if owned:
+                first_term = self._termed.get(pid)
+                if first_term is None:
+                    try:
+                        self._os_kill(pid, signal.SIGTERM)
+                        self._termed[pid] = time.time()
+                        self._record_kill(pid, sig, info, reason, "SIGTERM", owned)
+                        self.log.warning(f"autoprune: SIGTERM PID {pid} [{sig}] age={int(info['age'])}s "
+                                         f"cpu={info['cpu']:.1f}s cwd={info.get('_cwd', '?')} — {reason}")
+                    except (ProcessLookupError, PermissionError) as e:
+                        self.log.warning(f"autoprune: PID {pid} SIGTERM failed: {e}")
+                    continue
+                elif time.time() - first_term < 60:
+                    continue  # grace window: skip SIGKILL this sweep
             try:
                 self._os_kill(pid, signal.SIGKILL)
                 killed.append((pid, sig, info["age"], info["cpu"], reason, "KILLED"))
-                self.log.info(
+                self._record_kill(pid, sig, info, reason, "SIGKILL", owned)
+                self._wedge_votes.pop(pid, None)
+                self._termed.pop(pid, None)
+                (self.log.warning if owned else self.log.info)(
                     f"autoprune: killed PID {pid} [{sig}] age={int(info['age'])}s "
                     f"cpu={info['cpu']:.1f}s — {reason}")
             except (ProcessLookupError, PermissionError) as e:
@@ -460,7 +611,7 @@ class AutoPrune:
         if now - self.last_sweep < interval:
             return
         self.last_sweep = now
-        self.sweep(min_age=min_age)
+        self.sweep(min_age=min_age, cfg=cfg)
 
 auto_prune = AutoPrune(log)
 

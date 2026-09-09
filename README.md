@@ -194,6 +194,24 @@ Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 
 ---
 
+## v1.3.0 swarm-aware pruning
+
+**AutoPrune no longer murders live swarm tools.** Workers deliberately detach
+long gates (`start_new_session`) so harness kills can't take them down — the
+old rules read that deliberate detachment as abandonment and killed tsc/vitest
+processes mid-gate, parking their agents with no error surfaced. Three fixes:
+1. A worker-toolchain proc whose cwd sits inside a recently-active session
+   directory is **session-owned**: it needs **3 consecutive quiet sweeps** to
+   convict (bursty compilers idle that long under load), and the 10-minute
+   busy cap never applies (2-hour grace instead).
+2. Owned kills go **SIGTERM-first** — clean exits write the `.exit` files
+   worker polling waits on — SIGKILL only if still eligible after 60s.
+3. Every kill (TERM or KILL) is appended to `~/.opencode_guardian/kills.jsonl`
+   with cwd and ownership, so a dead tool is visible instead of silent.
+   Tune: `prune_votes`, `prune_session_window_s`, `prune_session_grace_s`.
+
+---
+
 ## v1.2.3 safety fixes
 
 **AutoPrune no longer kills idle servers.** The old idle heuristic mistook
