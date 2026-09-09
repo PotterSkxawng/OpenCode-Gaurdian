@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.4.0 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.4.1 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
 
 New in v1.4.0:
@@ -707,12 +707,12 @@ class ParkedHealer:
                 if descendant_live:
                     continue
                 info = cur.execute(
-                    "SELECT parent_id, title, agent, mode FROM session WHERE id=?",
+                    "SELECT parent_id, title, agent FROM session WHERE id=?",
                     (sid,)).fetchone()
                 out.append({"id": sid, "parent": info[0] if info else None,
                             "title": (info[1] if info else "")[:80],
                             "agent": (info[2] if info and len(info) > 2 else None),
-                            "mode": (info[3] if info and len(info) > 3 else None),
+                            "mode": "primary",
                             "silent_s": int((self._now_ms() - mx) / 1000),
                             "dangling": dang})
             con.close()
@@ -777,7 +777,7 @@ class ParkedHealer:
                 for par, ws in byparent.items():
                     try:
                         srow = cur.execute(
-                            "SELECT agent, mode FROM session WHERE id=?",
+                            "SELECT agent FROM session WHERE id=?",
                             (par,)).fetchone()
                         latest = cur.execute(
                             "SELECT id FROM message WHERE session_id=? "
@@ -813,7 +813,7 @@ class ParkedHealer:
                                 "resume with this context):\n" + "\n".join(lines))
                         mdata = {"role": "assistant",
                                  "agent": (srow[0] if srow else None) or "general",
-                                 "mode": (srow[1] if srow and len(srow) > 1 else None) or "primary",
+                                 "mode": "primary",
                                  "time": {"created": now, "completed": now},
                                  "finish": "stop"}
                         if latest:

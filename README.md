@@ -194,6 +194,20 @@ Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 
 ---
 
+## v1.4.1 healer actually detects (bugfix)
+
+v1.4.0's detector queried a nonexistent `mode` column, so every scan threw
+into the blanket except and reported 0 parked — always. Fixed the column
+(facts: the session table has `agent`, no `mode`) and verified against the
+live wave: 14 parked sessions found, including the root's own 15 dangling
+calls.
+
+```bash
+oc heal               # status: how many parked right now
+```
+
+---
+
 ## v1.4.0 parked-session healer
 
 **Silently-parked agents get closed with cause instead of saying `running`
