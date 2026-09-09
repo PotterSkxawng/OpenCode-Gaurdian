@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.4.3 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.4.4 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
 
 New in v1.4.0:
@@ -841,12 +841,14 @@ class ParkedHealer:
                 for par, ws in byparent.items():
                     try:
                         srow = cur.execute(
-                            "SELECT agent FROM session WHERE id=?",
+                            "SELECT agent, directory FROM session WHERE id=?",
                             (par,)).fetchone()
                         # parentID must be a USER message — the client validates
-                        # the chain and 400s otherwise (v1.4.3 fix).
+                        # the chain and 400s otherwise (v1.4.3 fix). Model/shape
+                        # fields mirror a real assistant row: the context ring
+                        # sums tokens.input and 400s/crashes on gaps (v1.4.4).
                         latest = cur.execute(
-                            "SELECT id FROM message WHERE session_id=? "
+                            "SELECT id, json_extract(data,'$.model') FROM message WHERE session_id=? "
                             "AND json_extract(data,'$.role')='user' "
                             "ORDER BY time_created DESC LIMIT 1",
                             (par,)).fetchone()
@@ -879,13 +881,32 @@ class ParkedHealer:
                         body = ("[guardian-healer] Parked sessions closed (no activity, "
                                 "no live descendants; transcripts intact — re-prompt to "
                                 "resume with this context):\n" + "\n".join(lines))
+                        um = {}
+                        if latest and latest[1]:
+                            try:
+                                um = json.loads(latest[1])
+                            except Exception:
+                                um = {}
+                        pdir = (srow[1] if srow and len(srow) > 1 and srow[1] else "")
                         mdata = {"role": "assistant",
                                  "agent": (srow[0] if srow else None) or "general",
                                  "mode": "primary",
+                                 "variant": um.get("variant") or "max",
+                                 "path": {"cwd": pdir, "root": pdir},
+                                 "cost": 0,
+                                 "tokens": {"input": 0, "output": 0, "reasoning": 0,
+                                            "cache": {"read": 0, "write": 0}},
+                                 "modelID": um.get("modelID") or "z-ai/glm-5.3-free",
+                                 "providerID": um.get("providerID") or "tokenrouter",
                                  "time": {"created": now, "completed": now},
                                  "finish": "stop"}
                         if latest:
                             mdata["parentID"] = latest[0]
+                        # fail loud, never half-write: client requires these
+                        if not isinstance(mdata.get("tokens"), dict) or "input" not in mdata["tokens"]:
+                            raise ValueError("digest tokens shape invalid")
+                        if "parentID" not in mdata:
+                            raise ValueError("digest has no user parent")
                         mid = "msg_" + uuid.uuid4().hex[:24]
                         cur.execute(
                             "INSERT INTO message (id, session_id, time_created, time_updated, data) "

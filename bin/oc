@@ -17,7 +17,7 @@ CONFIG_PATH = os.path.join(GUARDIAN_DIR, "config.json")
 PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", "ai.opencode.guardian.plist")
 REPO_URL = "https://github.com/PotterSkxawng/opencode-guardian.git"
 INSTALL_URL = "https://raw.githubusercontent.com/PotterSkxawng/opencode-guardian/main/install.sh"
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 
 # ── ANSI Color Palette ──────────────────────────────────────
 RESET  = "\033[0m"

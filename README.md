@@ -194,6 +194,15 @@ Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 
 ---
 
+## v1.4.4 digest carries full assistant shape (bugfix)
+
+Digests missed the `tokens` object (plus cost/model/path), crashing the
+context ring (`tokenTotal` reading `.input` of undefined). Digests now
+mirror a real assistant row, and a fail-loud gate refuses to write unless
+tokens + user-parent validate — third and last of the hand-rolled-row bugs.
+
+---
+
 ## v1.4.3 digest chains to user messages (bugfix)
 
 Healer digests set `parentID` to the latest message of any role — when that
