@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenCode Guardian v1.4.1 (Strict Passive Optimizer & Safety Daemon)
+OpenCode Guardian v1.4.2 (Strict Passive Optimizer & Safety Daemon)
 Cross-Mac, User-Independent Open Source Edition
 
 New in v1.4.0:
@@ -733,6 +733,46 @@ class ParkedHealer:
         except Exception as e:
             self.log.warning(f"healer: log write failed: {e}")
 
+    @staticmethod
+    def _child_ids(part_data, self_id):
+        """Session IDs referenced by a task part (the spawned child)."""
+        import re
+        try:
+            ids = re.findall(r"ses_[A-Za-z0-9]+", part_data or "")
+            return [i for i in ids if i != self_id]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _render_output(session_id, state, text, summary=None):
+        tag = "task_error" if state == "error" else "task_result"
+        lines = [f'<task id="{session_id}" state="{state}">']
+        if summary:
+            lines.append(f"<summary>{summary}</summary>")
+        lines += [f"<{tag}>", text, f"</{tag}>", "</task>"]
+        return "\n".join(lines)
+
+    def _child_result(self, cur, child_id):
+        """Final text of a completed child session, else None."""
+        try:
+            m = cur.execute(
+                "SELECT json_extract(data,'$.time.completed') FROM message "
+                "WHERE session_id=? ORDER BY time_created DESC LIMIT 1",
+                (child_id,)).fetchone()
+            if not m or m[0] is None:
+                return None
+            t = cur.execute(
+                "SELECT json_extract(data,'$.text') FROM part "
+                "WHERE session_id=? AND json_extract(data,'$.type')='text' "
+                "AND length(json_extract(data,'$.text')) > 0 "
+                "ORDER BY time_created DESC LIMIT 1",
+                (child_id,)).fetchone()
+            if t and t[0]:
+                return t[0]
+            return None
+        except Exception:
+            return None
+
     def heal(self, dry_run=True, after_s=1200, digest_on=True, confirmed=False,
              max_age_s=86400):
         """Detect and (unless dry_run) heal. Returns a report dict.
@@ -755,19 +795,43 @@ class ParkedHealer:
         try:
             con = sqlite3.connect(DB, timeout=10)
             cur = con.cursor()
+            now0 = self._now_ms()
             for w in actionable:
-                cur.execute(
-                    "UPDATE part SET data=json_set(data,'$.state.status','error','$.state.error',?) "
-                    "WHERE session_id=? AND json_extract(data,'$.type')='tool' "
+                parts = cur.execute(
+                    "SELECT id, data FROM part WHERE session_id=? "
+                    "AND json_extract(data,'$.type')='tool' "
                     "AND json_extract(data,'$.tool')='task' "
                     "AND json_extract(data,'$.state.status')='running'",
-                    (f"Parked: no activity for {w['silent_s']}s and no live "
-                     f"descendants (guardian healer)", w["id"]))
+                    (w["id"],)).fetchall()
+                relinked, marked = 0, 0
+                for pid, pdata in parts:
+                    done = False
+                    for cid in self._child_ids(pdata, w["id"]):
+                        text = self._child_result(cur, cid)
+                        if text:
+                            cur.execute(
+                                "UPDATE part SET data=json_set(data,'$.state.status','completed',"
+                                "'$.state.output',?,'$.state.time.end',?) WHERE id=?",
+                                (self._render_output(cid, "completed", text[:6000]), now0, pid))
+                            relinked += 1
+                            self._record({"action": "relink", "parent": w["id"],
+                                          "child": cid, "part": pid[-8:]})
+                            done = True
+                            break
+                    if not done:
+                        cur.execute(
+                            "UPDATE part SET data=json_set(data,'$.state.status','error','$.state.error',?,'$.state.time.end',?) "
+                            "WHERE id=?",
+                            (f"Parked: no activity for {w['silent_s']}s and no live "
+                             f"descendants (guardian healer)", now0, pid))
+                        marked += 1
                 report["healed"].append(w["id"])
                 self._votes.pop(w["id"], None)
                 self._record({"action": "mark", "session": w["id"],
                               "title": w["title"], "silent_s": w["silent_s"],
-                              "dangling": w["dangling"]})
+                              "dangling": w["dangling"], "relinked": relinked,
+                              "marked": marked})
+                w["relinked"], w["marked"] = relinked, marked
             con.commit()
             if digest_on:
                 byparent = {}
@@ -802,8 +866,9 @@ class ParkedHealer:
                                 (x["id"],)).fetchall()
                             fles = ", ".join(f[0] for f in files if f[0])
                             lines.append(
-                                f"- {x['title'][:60]} (quiet {x['silent_s'] // 60}m, "
-                                f"{x['dangling']} dangling calls) last: " +
+                                f"- {x['title'][:60]} (quiet {x['silent_s'] // 60}m): " +
+                                f"{x.get('relinked', 0)} results restored, " +
+                                f"{x.get('marked', 0)} calls closed; last: " +
                                 "; ".join(f"{r[0]}/{r[1] or ''}/{r[2] or ''}@{r[3][11:16]}"
                                           for r in last) +
                                 (f" files: {fles}" if fles else ""))

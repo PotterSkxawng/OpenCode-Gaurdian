@@ -194,6 +194,20 @@ Config persists in `~/.opencode_guardian/config.json`: `auto_prune`,
 
 ---
 
+## v1.4.2 terminal parts carry time.end (bugfix)
+
+Closing parked calls without `state.time.end` crashed the client on reload
+(`Missing key at parts[N].state.time.end`, 400 on message fetch) — the UI
+schema requires it on terminal parts. All 108 affected rows repaired;
+the healer now stamps `time.end` on every mark, and re-link already did.
+
+Also in this release: **result re-linking** — when a parked parent's child
+actually finished, the healer restores the child's final text into the
+parent task block in the exact completion format, so the next turn reads
+it naturally instead of finding a corpse.
+
+---
+
 ## v1.4.1 healer actually detects (bugfix)
 
 v1.4.0's detector queried a nonexistent `mode` column, so every scan threw
