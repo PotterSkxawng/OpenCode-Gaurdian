@@ -4,7 +4,7 @@
 
 **The session stability layer for OpenCode on macOS.**
 
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://www.apple.com/macos/)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 [![OpenCode](https://img.shields.io/badge/works%20with-OpenCode-orange.svg)](https://opencode.ai)
@@ -126,7 +126,7 @@ opencode-guardian/
 ├── daemon/
 │   └── guardian.py     # Background launchd service for tuning and health
 ├── install.sh          # Universal zero-dependency macOS installer
-├── LICENSE             # Apache 2.0
+├── LICENSE             # MITNC-1.0
 └── README.md
 ```
 
@@ -134,7 +134,12 @@ opencode-guardian/
 
 ## License
 
-OpenCode Guardian is licensed under the [Apache License 2.0](LICENSE).
+OpenCode Guardian is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT terms for everyone except Anthropic, PBC and its affiliates, which receive no rights of any kind, including training, evaluation, and distillation rights.
+
+Two things worth knowing:
+
+- **This narrowed the license.** Versions up to and including the Apache-2.0 era remain Apache-2.0 for anyone who already has them, and those grants cannot be revoked. Apache-2.0's express patent grant (§3) does not carry into MITNC-1.0, so downstream users lose it going forward.
+- **MITNC-1.0 is source-available, not OSI open source,** because the Open Source Definition forbids restrictions aimed at a specific organization. Expect `Other`/custom license detection, and expect some package tooling and corporate OSS policies to reject it.
 
 
 ---
